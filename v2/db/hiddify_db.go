@@ -1,208 +1,17 @@
 package db
 
 import (
-	"bytes"
-	"encoding/gob"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
+	"path/filepath"
 	"reflect"
-	"time"
-
-	"github.com/syndtr/goleveldb/leveldb/opt"
-	tmdb "github.com/tendermint/tm-db"
+	"sort"
+	"strings"
+	"sync"
 )
-
-// getDB initializes the database with retry logic. If it fails after 100 attempts, it returns nil.
-func getDB(name string, readOnly bool) (tmdb.DB, error) {
-	// Check if the database file exists; if not, set to readOnly
-	dbPath := "data/" + name + ".db"
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		readOnly = false
-	}
-	const retryAttempts = 100
-	const retryDelay = 50 * time.Millisecond
-
-	var db tmdb.DB
-	var err error
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("Recovered from panic: %v", r)
-		}
-	}()
-	for i := 0; i < retryAttempts; i++ {
-		// Set readOnly to true for the first 80 attempts
-		opts := &opt.Options{ReadOnly: readOnly && i < 80}
-
-		db, err = tmdb.NewGoLevelDBWithOpts(name, "./data", opts)
-		if err == nil {
-			return db, nil
-		}
-		log.Printf("Failed attempt %d to initialize the database: %v", i, err)
-		time.Sleep(retryDelay)
-	}
-	return nil, err
-}
-
-// GetTable returns a new Table instance for the generic type T, ensuring the struct has an "Id" field.
-func GetTable[T any]() *Table[T] {
-	var t T
-	typeName := reflect.TypeOf(t).Name()
-	if !hasIdField(t) {
-		panic(fmt.Sprintf("Table %s must have a field named 'Id'", typeName))
-	}
-	return &Table[T]{name: typeName}
-}
-
-// hasIdField checks if the struct has a field named "Id".
-func hasIdField[T any](t T) bool {
-	val := reflect.Indirect(reflect.ValueOf(t))
-
-	if val.Kind() != reflect.Struct {
-		return false
-	}
-
-	return val.FieldByName("Id").IsValid()
-}
-
-// getIdBytes converts an ID to its byte representation for storage in the database.
-func getIdBytes(id any) []byte {
-	res, err := SerializeKey(id)
-	if err != nil {
-		return nil
-	}
-	return res
-}
-
-// 	if id == nil {
-// 		return nil
-// 	}
-
-// 	var buf bytes.Buffer
-// 	switch v := id.(type) {
-// 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-// 		if err := binary.Write(&buf, binary.BigEndian, v); err == nil {
-// 			return buf.Bytes()
-// 		}
-// 	case string:
-// 		return []byte(v)
-// 	case []byte:
-// 		return v
-// 	default:
-// 		return []byte(fmt.Sprint(v))
-// 	}
-// 	return nil
-// }
-
-// getId retrieves the "Id" field from the struct T.
-func getId[T any](t T) any {
-	val := reflect.Indirect(reflect.ValueOf(t))
-
-	if val.Kind() != reflect.Struct {
-		return nil
-	}
-
-	field := val.FieldByName("Id")
-	if field.IsValid() {
-		return field.Interface()
-	}
-	return nil
-}
-
-// Table represents a database table for generic type T.
-type Table[T any] struct {
-	name string
-}
-
-// All retrieves all entries from the database and unmarshals them into a slice of T.
-func (tbl *Table[T]) All() ([]*T, error) {
-	db, err := getDB(tbl.name, true)
-	if db == nil {
-		return nil, fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
-
-	var items []*T
-	iter, err := db.Iterator(nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer iter.Close()
-
-	for ; iter.Valid(); iter.Next() {
-
-		item, err := Deserialize[T](iter.Value())
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, nil
-}
-
-func Serialize(data any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	err := enc.Encode(data)
-	return buf.Bytes(), err
-
-	// return json.Marshal(data)
-}
-
-func SerializeKey(data any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	err := enc.Encode(data)
-	return buf.Bytes(), err
-}
-
-func Deserialize[T any](data []byte) (*T, error) {
-	var obj T
-	buf := bytes.NewBuffer(data)
-	dec := gob.NewDecoder(buf)
-	err := dec.Decode(&obj)
-	return &obj, err
-
-	// return &obj, json.Unmarshal(data, &obj)
-}
-
-// UpdateInsert inserts or updates multiple items in the database.
-func (tbl *Table[T]) UpdateInsert(items ...*T) error {
-	db, err := getDB(tbl.name, false)
-	if db == nil {
-		return fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
-
-	for _, item := range items {
-		// b, err := json.Marshal(item)
-		b, err := Serialize(item)
-		if err != nil {
-			return err
-		}
-		if err := db.Set(getIdBytes(getId(item)), b); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Delete removes entries by their IDs.
-func (tbl *Table[T]) Delete(ids ...any) error {
-	db, err := getDB(tbl.name, false)
-	if db == nil {
-		return fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
-
-	for _, id := range ids {
-		if err := db.Delete(getIdBytes(id)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 // ErrNotFound is the error of Get when no item has the id, and ErrInvalidValue when the stored
 // item cannot be read back. Any other error of Get is the store's (it could not be opened or
@@ -212,22 +21,232 @@ var (
 	ErrInvalidValue = errors.New("invalid stored value")
 )
 
-// Get retrieves a single item by its ID.
-func (tbl *Table[T]) Get(id any) (*T, error) {
-	db, err := getDB(tbl.name, true)
-	if db == nil {
-		return nil, fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
-	}
-	defer db.Close()
+var storeMu sync.RWMutex
 
-	b, err := db.Get(getIdBytes(id))
+// Table represents an atomic per-key JSON file store under data/<TypeName>.db/.
+// Using atomic temp-file + fsync + rename avoids single-process LevelDB file locks and Go-only
+// gob encoding across foreground/extension processes.
+type Table[T any] struct {
+	name string
+}
+
+// GetTable returns a Table instance for generic struct type T, ensuring T has an "Id" field.
+func GetTable[T any]() *Table[T] {
+	var t T
+	typ := reflect.TypeOf(t)
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if typ.Kind() != reflect.Struct {
+		panic(fmt.Sprintf("Table %v must be a struct", typ))
+	}
+	if _, ok := typ.FieldByName("Id"); !ok {
+		panic(fmt.Sprintf("Table %s must have a field named 'Id'", typ.Name()))
+	}
+	return &Table[T]{name: typ.Name()}
+}
+
+func (tbl *Table[T]) dirPath() string {
+	return filepath.Join("data", tbl.name+".db")
+}
+
+func keyFileName(id any) string {
+	raw := fmt.Sprint(id)
+	if raw == "" {
+		return "_.json"
+	}
+	return hex.EncodeToString([]byte(raw)) + ".json"
+}
+
+func extractID[T any](item *T) (any, error) {
+	if item == nil {
+		return nil, errors.New("nil item")
+	}
+	val := reflect.Indirect(reflect.ValueOf(item))
+	if val.Kind() != reflect.Struct {
+		return nil, errors.New("item is not a struct")
+	}
+	field := val.FieldByName("Id")
+	if !field.IsValid() {
+		return nil, errors.New("missing Id field")
+	}
+	return field.Interface(), nil
+}
+
+func ensureStoreDir(dir string, create bool) error {
+	info, err := os.Stat(dir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if !create {
+				return ErrNotFound
+			}
+			return os.MkdirAll(dir, 0o700)
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("store path %s is not a directory", dir)
+	}
+	return nil
+}
+
+func atomicWriteFile(dir, fileName string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o600)
+
+	if err := os.Rename(tmpName, filepath.Join(dir, fileName)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func Serialize(data any) ([]byte, error) {
+	return json.Marshal(data)
+}
+
+func Deserialize[T any](data []byte) (*T, error) {
+	var obj T
+	if err := json.Unmarshal(data, &obj); err != nil {
 		return nil, err
 	}
-	if b == nil { // what the store answers for a missing key
-		return nil, fmt.Errorf("%s %v: %w", tbl.name, id, ErrNotFound)
+	return &obj, nil
+}
+
+// All retrieves all JSON entries in deterministic key-file order.
+func (tbl *Table[T]) All() ([]*T, error) {
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+
+	dir := tbl.dirPath()
+	if err := ensureStoreDir(dir, false); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
 	}
-	item, err := Deserialize[T](b)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") && !strings.HasPrefix(entry.Name(), ".") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+
+	items := make([]*T, 0, len(names))
+	for _, name := range names {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		item, err := Deserialize[T](raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s %s: %w: %w", tbl.name, name, ErrInvalidValue, err)
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+// UpdateInsert atomically writes each item under its Id.
+func (tbl *Table[T]) UpdateInsert(items ...*T) error {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+
+	dir := tbl.dirPath()
+	if err := ensureStoreDir(dir, true); err != nil {
+		return fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
+	}
+
+	for _, item := range items {
+		id, err := extractID(item)
+		if err != nil {
+			return err
+		}
+		raw, err := Serialize(item)
+		if err != nil {
+			return err
+		}
+		if err := atomicWriteFile(dir, keyFileName(id), raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Delete removes entries by their IDs; deleting a missing key succeeds.
+func (tbl *Table[T]) Delete(ids ...any) error {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+
+	dir := tbl.dirPath()
+	if err := ensureStoreDir(dir, false); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
+	}
+
+	for _, id := range ids {
+		err := os.Remove(filepath.Join(dir, keyFileName(id)))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// Get retrieves a single item by its ID.
+func (tbl *Table[T]) Get(id any) (*T, error) {
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+
+	dir := tbl.dirPath()
+	if err := ensureStoreDir(dir, false); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%s %v: %w", tbl.name, id, ErrNotFound)
+		}
+		return nil, fmt.Errorf("failed to open database %s, error: %w", tbl.name, err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, keyFileName(id)))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%s %v: %w", tbl.name, id, ErrNotFound)
+		}
+		return nil, err
+	}
+	item, err := Deserialize[T](raw)
 	if err != nil {
 		return nil, fmt.Errorf("%s %v: %w: %w", tbl.name, id, ErrInvalidValue, err)
 	}
