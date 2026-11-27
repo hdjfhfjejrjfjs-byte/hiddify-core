@@ -24,7 +24,6 @@ import (
 
 	"github.com/hiddify/hiddify-core/v2/config"
 	"github.com/hiddify/hiddify-core/v2/db"
-	"github.com/hiddify/hiddify-core/v2/ezytel"
 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
 	"github.com/hiddify/hiddify-core/v2/hello"
 	hutils "github.com/hiddify/hiddify-core/v2/hutils"
@@ -80,6 +79,7 @@ func Setup(params *SetupRequest, platformInterface libbox.PlatformInterface) (er
 			OomMemoryLimit:  deviceMemoryLimit,
 		})
 
+	_ = os.MkdirAll(filepath.Join(params.WorkingDir, "data"), 0o755)
 	hutils.RedirectStderr(fmt.Sprint(params.WorkingDir, "/data/stderr", params.Mode, ".log"))
 
 	Log(LogLevel_DEBUG, LogType_CORE, fmt.Sprintf("libbox.Setup success %s %s %s %v", params.BasePath, params.WorkingDir, params.TempDir, tcpConn))
@@ -165,15 +165,9 @@ func StartGrpcServer(listenAddressG string, service string) (*grpc.Server, error
 	}
 	s := grpc.NewServer()
 	if service == "core" {
-		// Setup("./tmp/", "./tmp", "./tmp", 11111, false)
 		RegisterCoreServer(s, &CoreService{})
-		// pb.RegisterExtensionHostServiceServer(s, &extension.ExtensionHostService{})
-	} else if service == "hello" {
-		// RegisterHelloServer(s, &hello.HelloService{})
-	} else if service == "ezytel" {
-		ezytel.RegisterEzytelServer(s, ezytel.NewEzytelService(""))
-	} else if service == "tunnel" {
-		// RegisterTunnelServiceServer(s, &TunnelService{})
+	} else {
+		registerDevNamedGrpcService(s, service)
 	}
 	log.Info("Server listening on %s", listenAddressG)
 	go func() {
@@ -254,7 +248,7 @@ func StartGrpcServerByMode(listenAddressG string, mode SetupMode) (*grpc.Server,
 	// Register your gRPC service here
 	RegisterCoreServer(server, &CoreService{})
 	hello.RegisterHelloServer(server, &hello.HelloService{})
-	ezytel.RegisterEzytelServer(server, ezytel.NewEzytelService(""))
+	registerDevGrpcServices(server)
 	// Listen on the provided address
 	lis, err := net.Listen("tcp", listenAddressG)
 	if err != nil {

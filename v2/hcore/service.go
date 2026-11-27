@@ -29,11 +29,7 @@ func NewService(ctx context.Context, options option.Options, stop <-chan struct{
 		Context:     ctx,
 		Debug:       static.debug,
 		LogMaxLines: 100,
-		// Options:           *options,
-		Handler: &logInterface,
-		ExtraServices: []adapter.LifecycleService{
-			&hiddifyMainServiceManager{},
-		},
+		Handler:     &logInterface,
 	}
 	watch := newStopwatch("start/service")
 	err := libbox.CheckConfigOptions(&options)

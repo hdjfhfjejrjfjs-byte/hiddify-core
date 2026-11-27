@@ -1,3 +1,5 @@
+//go:build with_dev_tools
+
 package grpcweb
 
 import (

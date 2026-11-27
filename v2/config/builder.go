@@ -63,11 +63,12 @@ const (
 	InboundDirectTag     = "dns-in"
 )
 
-var (
+const (
 	OutboundMainDetour       = OutboundSelectTag
 	OutboundWARPConfigDetour = OutboundDirectFragmentTag
-	PredefinedOutboundTags   = []string{OutboundDirectTag, OutboundBypassTag, OutboundSelectTag, OutboundURLTestTag, OutboundDirectFragmentTag, ChainExtraSecurityTag, ChainUnblockerTag}
 )
+
+var PredefinedOutboundTags = []string{OutboundDirectTag, OutboundBypassTag, OutboundSelectTag, OutboundURLTestTag, OutboundDirectFragmentTag, ChainExtraSecurityTag, ChainUnblockerTag}
 
 // TODO include selectors
 func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptions) (*option.Options, error) {
@@ -98,14 +99,15 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	staticIPs := make(map[string][]string)
 	// staticIPs["api.cloudflareclient.com"] = []string{"104.16.192.82", "2606:4700::6810:1854", getRandomWarpIP()}
 	// setNTP(&options)
-	if err := setOutbounds(&options, input, hopts, &staticIPs); err != nil {
+	mainDetour, err := setOutbounds(&options, input, hopts, &staticIPs)
+	if err != nil {
 		return nil, err
 	}
-	if err := setDns(&options, hopts, &staticIPs); err != nil {
+	if err := setDns(&options, hopts, &staticIPs, mainDetour); err != nil {
 		return nil, err
 	}
 
-	if err := setRoutingOptions(&options, hopts); err != nil {
+	if err := setRoutingOptions(&options, hopts, mainDetour); err != nil {
 		return nil, err
 	}
 	if ipv6Only {
@@ -175,15 +177,10 @@ func isDNSOutbound(out option.Outbound) bool {
 	return ok && invalid.OriginalType == C.TypeDNS
 }
 
-func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOptions, staticIPs *map[string][]string) error {
+func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOptions, staticIPs *map[string][]string) (string, error) {
 	var outbounds []option.Outbound
 	var endpoints []option.Endpoint
 	var tags []string
-	// OutboundMainProxyTag = OutboundSelectTag
-	// inbound==warp over proxies
-	// outbound==proxies over warp
-	OutboundMainDetour = OutboundSelectTag
-	OutboundWARPConfigDetour = OutboundDirectFragmentTag
 	chainPsiphon := chainUsesPsiphon(opt)
 	keptPsiphon := ""
 	removedPsiphon := map[string]bool{}
@@ -199,7 +196,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 		}
 		outbound, err := patchOutbound(out, *opt, staticIPs)
 		if err != nil {
-			return err
+			return "", err
 		}
 		out = *outbound
 
@@ -237,7 +234,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 		}
 		out, err := patchEndpoint(&end, *opt, staticIPs)
 		if err != nil {
-			return err
+			return "", err
 		}
 
 		if !strings.Contains(out.Tag, "§hide§") {
@@ -247,8 +244,9 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 		endpoints = append(endpoints, *out)
 	}
 	redirectRemovedPsiphon(outbounds, endpoints, removedPsiphon, keptPsiphon)
-	if err := setChainHop(opt, &outbounds, &endpoints); err != nil {
-		return err
+	mainDetour, err := setChainHop(opt, &outbounds, &endpoints)
+	if err != nil {
+		return "", err
 	}
 	fitWireGuardInWireGuard(endpoints)
 	warpBehindDetour(outbounds, endpoints)
@@ -313,7 +311,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 		},
 	}
 	if len(tags) == 0 {
-		return fmt.Errorf("profile has no usable outbound")
+		return "", fmt.Errorf("profile has no usable outbound")
 	}
 	defaultSelect := tags[0]
 
@@ -374,7 +372,7 @@ func setOutbounds(options *option.Options, input *option.Options, opt *HiddifyOp
 		}...,
 	)
 
-	return nil
+	return mainDetour, nil
 }
 
 func isBlockedConnectionTestUrl(d string) bool {
@@ -652,7 +650,7 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) {
 	}
 }
 
-func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+func setRoutingOptions(options *option.Options, hopt *HiddifyOptions, mainDetour string) error {
 	dnsRules := []option.DefaultDNSRule{}
 	routeRules := []option.Rule{}
 	rulesets := []option.RuleSet{}
@@ -726,7 +724,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		routeRules = append(routeRules, option.Rule{
 			Type: C.RuleTypeDefault,
 			DefaultOptions: option.DefaultRule{
-				RawDefaultRule: option.RawDefaultRule{IPVersion: 6, IPv6UnavailableVia: ipv6ByOutbound(hopt, OutboundMainDetour)},
+				RawDefaultRule: option.RawDefaultRule{IPVersion: 6, IPv6UnavailableVia: ipv6ByOutbound(hopt, mainDetour)},
 				RuleAction: option.RuleAction{
 					Action:        C.RuleActionTypeReject,
 					RejectOptions: option.RejectActionOptions{Method: C.RuleActionRejectMethodDefault},
@@ -766,7 +764,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RuleAction: option.RuleAction{
 				Action: C.RuleActionTypeRoute,
 				RouteOptions: option.RouteActionOptions{
-					Outbound: OutboundMainDetour,
+					Outbound: mainDetour,
 				},
 			},
 		},
@@ -786,7 +784,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	// 	},
 	// },	}
 
-	appRules := buildAppRouteRules(hopt)
+	appRules := buildAppRouteRules(hopt, mainDetour)
 	useAppRules := hopt.RouteRule != nil && hopt.RouteRule.RouteRule != nil
 	if useAppRules {
 		routeRules = append(routeRules, appRules.routeRules...)
@@ -1118,7 +1116,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	}
 	options.Route = &option.RouteOptions{
 		Rules:               routeRules,
-		Final:               OutboundMainDetour,
+		Final:               mainDetour,
 		IPv6Fallback:        ipv6ForClients(hopt.IPv6Mode), // see ipv6ForClients
 		AutoDetectInterface: (!C.IsAndroid && !C.IsIos) && (hopt.EnableTun || hopt.EnableTunService),
 		DefaultDomainResolver: &option.DomainResolveOptions{
@@ -1159,7 +1157,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 						Server: DNSFakeTag,
 						AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
 							Strategy:       clientDNSStrategy(hopt.RemoteDnsDomainStrategy, hopt.IPv6Mode),
-							IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundMainDetour),
+							IPv6ByOutbound: ipv6ByOutbound(hopt, mainDetour),
 							RewriteTTL:     &DEFAULT_DNS_TTL,
 							DisableCache:   true,
 							BypassIfFailed: true,
@@ -1180,7 +1178,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 					// no AAAA for the apps unless the IPv6 mode turns IPv6 on, and then none
 					// through a proxy found without IPv6 (hiddify-app #2307, #2420)
 					Strategy:       clientDNSStrategy(hopt.RemoteDnsDomainStrategy, hopt.IPv6Mode),
-					IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundMainDetour),
+					IPv6ByOutbound: ipv6ByOutbound(hopt, mainDetour),
 					RewriteTTL:     &DEFAULT_DNS_TTL,
 					BypassIfFailed: false,
 				},

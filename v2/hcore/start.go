@@ -13,7 +13,6 @@ import (
 	"github.com/hiddify/hiddify-core/v2/config"
 	"github.com/hiddify/hiddify-core/v2/db"
 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
-	service_manager "github.com/hiddify/hiddify-core/v2/service_manager"
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/libbox"
@@ -236,11 +235,6 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 	}
 	saveLastStartRequest(in)
 
-	Log(LogLevel_DEBUG, LogType_CORE, "Main Service pre start")
-	if err := service_manager.OnMainServicePreStart(options); err != nil {
-		return errorWrapper(MessageType_ERROR_EXTENSION, err)
-	}
-	watch.step("extensions pre start")
 	if err := contextErr(ctx); err != nil {
 		return cancelledStart(err)
 	}

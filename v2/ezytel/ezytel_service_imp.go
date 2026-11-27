@@ -1,3 +1,5 @@
+//go:build with_dev_tools
+
 package ezytel
 
 import (
@@ -45,12 +47,14 @@ func NewEzytelService(cacheDir string) *EzytelService {
 		client: &http.Client{
 			Timeout: 35 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 				ResponseHeaderTimeout: 30 * time.Second,
 			},
 		},
 	}
 }
+
+var validChannelID = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 
 // GetCacheDir returns the directory where avatars and channel JSON snapshots
 // are written. Useful for callers that want to surface AvatarPath as a
@@ -69,8 +73,8 @@ func (s *EzytelService) ensureCacheDir() error {
 
 func (s *EzytelService) GetChannelMessages(ctx context.Context, in *ChannelMessagesRequest) (*ChannelMessagesResponse, error) {
 	chid := strings.TrimSpace(in.ChannelId)
-	if chid == "" {
-		return nil, fmt.Errorf("channel_id is required")
+	if !validChannelID.MatchString(chid) {
+		return nil, fmt.Errorf("invalid channel_id")
 	}
 	path := chid
 	if in.Before != 0 {
@@ -258,8 +262,8 @@ func extractProxyHexes(s string) map[string]struct{} {
 
 func (s *EzytelService) GetChannelInfo(ctx context.Context, in *ChannelInfoRequest) (*ChannelInfo, error) {
 	chid := strings.TrimSpace(in.ChannelId)
-	if chid == "" {
-		return nil, fmt.Errorf("channel_id is required")
+	if !validChannelID.MatchString(chid) {
+		return nil, fmt.Errorf("invalid channel_id")
 	}
 
 	cacheFile := filepath.Join(s.cacheDir, chid+".json")

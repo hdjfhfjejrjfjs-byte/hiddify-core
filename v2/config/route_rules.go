@@ -39,9 +39,10 @@ func (r RouteRuleOptions) MarshalJSON() ([]byte, error) {
 // remote rule-sets they use. A rule-set URL may hold "{region}"; it is dropped while the region is
 // unset or "other", and a rule left without any condition is dropped too (it would match everything).
 type appRouteRules struct {
-	region   string
-	fakeDNS  bool
-	strategy option.DomainStrategy
+	region     string
+	fakeDNS    bool
+	strategy   option.DomainStrategy
+	mainDetour string
 
 	routeRules []option.Rule
 	dnsRules   []option.DefaultDNSRule
@@ -50,13 +51,14 @@ type appRouteRules struct {
 	usedTags   map[string]bool
 }
 
-func buildAppRouteRules(hopt *HiddifyOptions) *appRouteRules {
+func buildAppRouteRules(hopt *HiddifyOptions, mainDetour string) *appRouteRules {
 	b := &appRouteRules{
-		region:   hopt.Region,
-		fakeDNS:  hopt.EnableFakeDNS,
-		strategy: hopt.DirectDnsDomainStrategy,
-		tagByURL: map[string]string{},
-		usedTags: map[string]bool{},
+		region:     hopt.Region,
+		fakeDNS:    hopt.EnableFakeDNS,
+		strategy:   hopt.DirectDnsDomainStrategy,
+		mainDetour: mainDetour,
+		tagByURL:   map[string]string{},
+		usedTags:   map[string]bool{},
 	}
 	if hopt.RouteRule == nil || hopt.RouteRule.RouteRule == nil {
 		return b
@@ -158,7 +160,7 @@ func (b *appRouteRules) add(rule *Rule) {
 			RejectOptions: option.RejectActionOptions{Method: C.RuleActionRejectMethodDefault},
 		}
 	default:
-		action.RouteOptions.Outbound = OutboundMainDetour
+		action.RouteOptions.Outbound = b.mainDetour
 	}
 	b.routeRules = append(b.routeRules, option.Rule{
 		Type:           C.RuleTypeDefault,

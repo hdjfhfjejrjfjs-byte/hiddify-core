@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/hiddify/hiddify-core/v2/hcommon"
-	"github.com/hiddify/hiddify-core/v2/service_manager"
 )
 
 var (
@@ -17,7 +16,7 @@ var (
 )
 
 func InitHiddifyService() error {
-	return service_manager.StartServices()
+	return nil
 }
 
 // Setup sets the core up for a gRPC client. Setup itself answers an already started server (under

@@ -43,7 +43,7 @@ func getDnsAddress(d string) string {
 	return d
 }
 
-func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string][]string) error {
+func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string][]string, mainDetour string) error {
 	remoteAddr := getDnsAddress(opt.RemoteDnsAddress)
 	fallbackAddr := "https://8.8.8.8/dns-query"
 	if remoteAddr == fallbackAddr {
@@ -54,11 +54,11 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	// 	remoteAddr = strings.Replace(remoteAddr, "udp://", "tcp://", 1)
 	// }
 
-	remote_dns, err := getDNSServerOptions(DNSRemoteTag, remoteAddr, DNSDirectTag, OutboundMainDetour)
+	remote_dns, err := getDNSServerOptions(DNSRemoteTag, remoteAddr, DNSDirectTag, mainDetour)
 	if err != nil {
 		return err
 	}
-	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, fallbackAddr, DNSDirectTag, OutboundMainDetour)
+	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, fallbackAddr, DNSDirectTag, mainDetour)
 	if err != nil {
 		return err
 	}
@@ -91,7 +91,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	// through a blocked proxy a UDP query only times out, while TCP fails at once, so every TCP
 	// server goes first, then UDP, then TLS
 	remoteGroup, remoteMembers, err := getDNSGroupOptions(DNSMultiRemoteTag, *remote_dns, remoteAddr, DNSDirectTag, true, func(string) string {
-		return OutboundMainDetour
+		return mainDetour
 	})
 	if err != nil {
 		return err

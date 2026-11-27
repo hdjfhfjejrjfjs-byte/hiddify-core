@@ -1,3 +1,5 @@
+//go:build with_dev_tools
+
 // Package grpcweb is a tiny HTML+gRPC harness for hiddify-core.
 //
 // It starts an insecure Core gRPC server and an HTML UI on the same TCP port

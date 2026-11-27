@@ -286,7 +286,7 @@ func IsChainUnblockerTag(tag string) bool {
 // setChainHop adds the active chain hop and routes the main profile through it:
 //   - extra security: the hop dials through the main selector and all traffic enters the hop
 //   - unblocker: the hop dials directly and every main outbound/endpoint dials through the hop
-func setChainHop(opt *HiddifyOptions, outbounds *[]option.Outbound, endpoints *[]option.Endpoint) error {
+func setChainHop(opt *HiddifyOptions, outbounds *[]option.Outbound, endpoints *[]option.Endpoint) (string, error) {
 	var (
 		hop    ChainHopOptions
 		tag    string
@@ -294,7 +294,7 @@ func setChainHop(opt *HiddifyOptions, outbounds *[]option.Outbound, endpoints *[
 	)
 	switch opt.ChainStatus {
 	case "", ChainStatusOff:
-		return nil
+		return OutboundSelectTag, nil
 	case ChainStatusExtraSecurity:
 		hop = opt.ExtraSecurity
 		tag = ChainHopTag(ChainStatusExtraSecurity, hop.Mode)
@@ -304,18 +304,17 @@ func setChainHop(opt *HiddifyOptions, outbounds *[]option.Outbound, endpoints *[
 		tag = ChainHopTag(ChainStatusUnblocker, hop.Mode)
 		detour = dialDetour(OutboundDirectTag)
 	default:
-		return fmt.Errorf("unknown chain status: %s", opt.ChainStatus)
+		return "", fmt.Errorf("unknown chain status: %s", opt.ChainStatus)
 	}
 
 	if hop.Mode == ChainModeSelectable {
 		chainSelectableHop(opt.ChainStatus, hop, tag, detour, outbounds, endpoints)
 	} else if err := addChainHop(opt.ChainStatus, hop, hop.Mode, tag, detour, outbounds, endpoints); err != nil {
-		return err
+		return "", err
 	}
 
 	if opt.ChainStatus == ChainStatusExtraSecurity {
-		OutboundMainDetour = tag
-		return nil
+		return tag, nil
 	}
 	// the resolver the proxies use without the hop (route.default_domain_resolver)
 	resolver := &option.DomainResolveOptions{
@@ -328,7 +327,7 @@ func setChainHop(opt *HiddifyOptions, outbounds *[]option.Outbound, endpoints *[
 	for i := range *endpoints {
 		chainDialer((*endpoints)[i].Options, (*endpoints)[i].Tag, tag, resolver)
 	}
-	return nil
+	return OutboundSelectTag, nil
 }
 
 // addChainHop adds the hop of one mode, named tag.

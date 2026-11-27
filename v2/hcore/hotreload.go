@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/hiddify/hiddify-core/v2/config"
-	service_manager "github.com/hiddify/hiddify-core/v2/service_manager"
 	"github.com/sagernet/sing-box/experimental/libbox"
 )
 
@@ -91,10 +90,6 @@ func reloadRunning(ctx context.Context, in *StartRequest) (MessageType, error) {
 	options, delegatedProxy, err := buildRunningConfig(ctx, in)
 	if err != nil {
 		return MessageType_ERROR_BUILDING_CONFIG, err
-	}
-	// extensions may change the config at start; apply them the same way
-	if err := service_manager.OnMainServicePreStart(options); err != nil {
-		return MessageType_ERROR_EXTENSION, err
 	}
 	if err := libbox.CheckConfigOptions(options); err != nil {
 		return MessageType_ERROR_BUILDING_CONFIG, err
