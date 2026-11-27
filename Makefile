@@ -133,6 +133,7 @@ ios-full: lib_install
 	cp HiddifyCore.podspec $(BINDIR)/$(LIBNAME).xcframework/
 
 ios: lib_install
+	rm -rf build
 	mkdir -p $(BINDIR)
 	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(IOS_TARGET) -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/HiddifyCore.xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
 	cp Info.plist $(BINDIR)/HiddifyCore.xcframework/
@@ -303,6 +304,7 @@ TUNNEL_TAGS=$(call tags,$(TAGS) $(MACOS_ADD_TAGS))
 
 .PHONY: macos-tunnel
 macos-tunnel: lib_install
+	rm -rf build
 	mkdir -p $(BINDIR)
 	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(MACOS_TUNNEL_TARGET) -macosversion 12.0 -libname HiddifyTunnelCore -tags $(TUNNEL_TAGS) \
 		-trimpath -ldflags "$(LDFLAGS)" \
