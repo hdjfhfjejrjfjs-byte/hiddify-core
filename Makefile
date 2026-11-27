@@ -111,10 +111,13 @@ protos:
 	# npx browserify extension/html/rpc/extension.js >extension/html/rpc.js
 
 
-lib_install: prepare
-	go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.11
-	go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.11
-	npm install
+GOMOBILE_VERSION=v0.1.12
+
+.PHONY: lib_install
+lib_install:
+	export PATH="$$(go env GOPATH)/bin:$$PATH"
+	command -v gomobile >/dev/null 2>&1 || go install -v github.com/sagernet/gomobile/cmd/gomobile@$(GOMOBILE_VERSION)
+	command -v gobind >/dev/null 2>&1 || go install -v github.com/sagernet/gomobile/cmd/gobind@$(GOMOBILE_VERSION)
 
 headers:
 	go build -buildmode=c-archive -o $(BINDIR)/ ./platform/desktop2
@@ -128,6 +131,8 @@ ios-full: lib_install
 	cp HiddifyCore.podspec $(BINDIR)/$(LIBNAME).xcframework/
 
 ios: lib_install
+	mkdir -p $(BINDIR)
+	export PATH="$$(go env GOPATH)/bin:$$PATH"
 	gomobile bind -v  -target ios -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/HiddifyCore.xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
 	cp Info.plist $(BINDIR)/HiddifyCore.xcframework/
 
@@ -296,10 +301,9 @@ macos-arm64:
 TUNNEL_TAGS=$(call tags,$(TAGS) $(MACOS_ADD_TAGS))
 
 .PHONY: macos-tunnel
-macos-tunnel:
+macos-tunnel: lib_install
 	mkdir -p $(BINDIR)
-	go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
-	go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.12
+	export PATH="$$(go env GOPATH)/bin:$$PATH"
 	gomobile bind -v -target macos -macosversion 12.0 -libname HiddifyTunnelCore -tags $(TUNNEL_TAGS) \
 		-trimpath -ldflags "$(LDFLAGS)" \
 		-o $(BINDIR)/HiddifyTunnelCore.xcframework \

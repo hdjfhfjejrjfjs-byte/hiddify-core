@@ -111,8 +111,9 @@ func (t *tunnel) overhead() uint32 {
 // warpBehindDetour sets up each WARP tunnel that dials through a detour (the extra security hop,
 // WARP in WARP), where searching for a way in only measures the detour, and is slow:
 //   - the scanner is off, for warp endpoints and MASQUE outbounds: its probes go through the detour;
-//   - a warp endpoint tries two addresses and no other port: the profile's IPv4 address, then an
-//     IPv6 WARP address (every WARP address serves every account) when that gets no handshake.
+//   - a warp endpoint keeps port rotation enabled (so WireGuard and AmneziaWG hops can rotate across
+//     Cloudflare's ports when the initial port fails handshake) and falls back from the profile's
+//     primary address to a secondary WARP address when it gets no handshake.
 //
 // Options a config sets itself are kept.
 func warpBehindDetour(outbounds []option.Outbound, endpoints []option.Endpoint) {
@@ -129,10 +130,6 @@ func warpBehindDetour(outbounds []option.Outbound, endpoints []option.Endpoint) 
 		if options.Scanner != nil {
 			options.Scanner.Enabled = false
 			options.Scanner.SearchNoise = false
-		}
-		if options.RotatePorts == nil {
-			rotatePorts := false
-			options.RotatePorts = &rotatePorts
 		}
 		if len(options.FallbackAddress) == 0 {
 			// an IPv4-only profile (auto4) falls back to another IPv4 address

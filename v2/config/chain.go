@@ -430,8 +430,11 @@ func chainWarpEndpoint(tag, chainStatus string, warp ChainWarpOptions, detour, m
 		UniqueIdentifier: "chain-" + chainStatus + "-" + mode,
 		Profile: option.WARPProfile{
 			License: warp.LicenseKey,
-			// Enroll without Profile.Detour so select cannot block registration before
-			// leaves are ready; tunnel traffic still uses DialerOptions.Detour.
+			// Behind a detour (extra security), enroll through the same detour as tunnel traffic
+			// so WARP registration does not attempt an unproxied direct connection to Cloudflare
+			// on networks where Cloudflare's registration endpoint is blocked. Unblocker has an
+			// empty detour and continues to enroll directly.
+			Detour: dialDetour(detour),
 		},
 		Noise: chainWarpNoise(warp),
 		Mode:  warpMode,
