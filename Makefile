@@ -112,28 +112,29 @@ protos:
 
 
 GOMOBILE_VERSION=v0.1.12
+IOS_TARGET ?= ios
+MACOS_TUNNEL_TARGET ?= macos
 
 .PHONY: lib_install
 lib_install:
-	export PATH="$$(go env GOPATH)/bin:$$PATH"
-	command -v gomobile >/dev/null 2>&1 || go install -v github.com/sagernet/gomobile/cmd/gomobile@$(GOMOBILE_VERSION)
+	@export PATH="$$(go env GOPATH)/bin:$$PATH"; \
+	command -v gomobile >/dev/null 2>&1 || go install -v github.com/sagernet/gomobile/cmd/gomobile@$(GOMOBILE_VERSION); \
 	command -v gobind >/dev/null 2>&1 || go install -v github.com/sagernet/gomobile/cmd/gobind@$(GOMOBILE_VERSION)
 
 headers:
 	go build -buildmode=c-archive -o $(BINDIR)/ ./platform/desktop2
 
 android: lib_install
-	CGO_LDFLAGS="-O2 -g -s -w -Wl,-z,max-page-size=16384" gomobile bind -v -androidapi=21 -javapkg=com.hiddify.core -libname=hiddify-core -tags=$(TAGS) -trimpath -ldflags="$(LDFLAGS)" -target=android -gcflags "all=-N -l" -o $(BINDIR)/$(LIBNAME).aar github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
+	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" CGO_LDFLAGS="-O2 -g -s -w -Wl,-z,max-page-size=16384" gomobile bind -v -androidapi=21 -javapkg=com.hiddify.core -libname=hiddify-core -tags=$(TAGS) -trimpath -ldflags="$(LDFLAGS)" -target=android -gcflags "all=-N -l" -o $(BINDIR)/$(LIBNAME).aar github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
 
 ios-full: lib_install
-	gomobile bind -v  -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
+	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
 	mv $(BINDIR)/$(PRODUCT_NAME).xcframework $(BINDIR)/$(LIBNAME).xcframework 
 	cp HiddifyCore.podspec $(BINDIR)/$(LIBNAME).xcframework/
 
 ios: lib_install
 	mkdir -p $(BINDIR)
-	export PATH="$$(go env GOPATH)/bin:$$PATH"
-	gomobile bind -v  -target ios -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/HiddifyCore.xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
+	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(IOS_TARGET) -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/HiddifyCore.xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
 	cp Info.plist $(BINDIR)/HiddifyCore.xcframework/
 
 
@@ -303,8 +304,7 @@ TUNNEL_TAGS=$(call tags,$(TAGS) $(MACOS_ADD_TAGS))
 .PHONY: macos-tunnel
 macos-tunnel: lib_install
 	mkdir -p $(BINDIR)
-	export PATH="$$(go env GOPATH)/bin:$$PATH"
-	gomobile bind -v -target macos -macosversion 12.0 -libname HiddifyTunnelCore -tags $(TUNNEL_TAGS) \
+	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(MACOS_TUNNEL_TARGET) -macosversion 12.0 -libname HiddifyTunnelCore -tags $(TUNNEL_TAGS) \
 		-trimpath -ldflags "$(LDFLAGS)" \
 		-o $(BINDIR)/HiddifyTunnelCore.xcframework \
 		github.com/sagernet/sing-box/experimental/libbox github.com/hiddify/hiddify-core/v2/hcore/tunnel
