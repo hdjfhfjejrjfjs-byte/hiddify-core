@@ -27,6 +27,12 @@ New
 
 Fix
 ~~~
+- Replace the LevelDB/gob store with atomic per-key JSON files (no retry-sleep
+  lock contention), unify the Windows/macOS/Linux desktop launchers into one
+  minimal `#![no_std]` Rust binary (`cmd/launcher`), move foreground diagnostics
+  scrubbing/packaging/`age` encryption to `libhiddify_rust`, isolate dev-only
+  modules behind `with_dev_tools`, and remove unreferenced extension/profile
+  dead code. [hiddify]
 - Keep top looks at the proxies at rest again every hour, and at once when a
   subscription's update brings new ones: a proxy that got faster, a new one, or
   one that failed once and works again takes the place of the slowest kept

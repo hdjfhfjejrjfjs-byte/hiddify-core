@@ -1,0 +1,23 @@
+[package]
+name = "hiddify-launcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+# Windows GUI subsystem (`WinMain`, no console window; exits 2 when invoked without arguments).
+gui = []
+# macOS helper app bundle (`Contents/Helpers/Hiddify Core.app`): registers with AppKit and holds an
+# NSProcessInfo user-initiated activity token so App Nap never throttles the proxy engine.
+macos_app = []
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

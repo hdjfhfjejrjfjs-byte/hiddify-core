@@ -4,7 +4,7 @@ BASENAME=$(PRODUCT_NAME)
 BINDIR=bin
 LIBNAME=$(PRODUCT_NAME)
 CLINAME=HiddifyCli
-# Windows' console launcher (cmd/launcher/main.c); HiddifyCli.exe in older cores
+# Windows' console launcher (cmd/launcher); HiddifyCli.exe in older cores
 WIN_CLINAME=HiddifyCore
 
 BRANCH=$(shell git branch --show-current)
@@ -105,8 +105,8 @@ protos:
 	# for f in $(shell find extension -name "*.proto"); do \
 	# 	protoc --go_opt=paths=source_relative --go-grpc_opt=paths=source_relative --go_out=./ --go-grpc_out=./  $$f; \
 	# done
-	protoc --go_opt=paths=source_relative --go-grpc_opt=paths=source_relative --go_out=./ --go-grpc_out=./  $(shell find v2 -name "*.proto") $(shell find extension -name "*.proto")
-	protoc --doc_out=./docs  --doc_opt=markdown,hiddifyrpc.md $(shell find v2 -name "*.proto") $(shell find extension -name "*.proto")
+	protoc --go_opt=paths=source_relative --go-grpc_opt=paths=source_relative --go_out=./ --go-grpc_out=./  $(shell find v2 -name "*.proto")
+	protoc --doc_out=./docs  --doc_opt=markdown,hiddifyrpc.md $(shell find v2 -name "*.proto")
 	# protoc --js_out=import_style=commonjs,binary:./extension/html/rpc/ --grpc-web_out=import_style=commonjs,mode=grpcwebtext:./extension/html/rpc/ $(shell find v2 -name "*.proto") $(shell find extension -name "*.proto")
 	# npx browserify extension/html/rpc/extension.js >extension/html/rpc.js
 
@@ -145,7 +145,7 @@ webui:
 .PHONY: windows-winres
 windows-winres:
 	go install github.com/tc-hib/go-winres@$(GO_WINRES_VERSION)
-	rm -f ./platform/desktop/rsrc_windows_*.syso ./cmd/launcher/*_windows_*.syso ./cmd/bydll/rsrc_windows_*.syso ./cmd/bydll/cli.syso
+	rm -f ./platform/desktop/rsrc_windows_*.syso ./cmd/launcher/*_windows_*.syso
 	echo "Windows PE file version: $(WIN_FILE_VERSION) (from $(VERSION))"
 	$$(go env GOPATH)/bin/go-winres make --in ./release/winres/core.json --out ./platform/desktop/rsrc --arch amd64 --file-version "$(WIN_FILE_VERSION)" --product-version "$(WIN_FILE_VERSION)"
 	$$(go env GOPATH)/bin/go-winres make --in ./release/winres/cli.json --out ./cmd/launcher/cli --arch amd64 --file-version "$(WIN_FILE_VERSION)" --product-version "$(WIN_FILE_VERSION)"
@@ -159,18 +159,27 @@ windows-amd64: prepare windows-winres
 	env GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc  $(GOBUILDLIB_WINDOWS) -tags $(TAGS),$(WINDOWS_ADD_TAGS)   -o $(BINDIR)/$(LIBNAME).dll ./platform/desktop
 	echo "core built, now building cli" 
 	ls -R $(BINDIR)/
-	# The launchers are one small C program (cmd/launcher/main.c) built three ways; each calls
-	# parseCli() in the DLL. The former Go stub (cmd/bydll, still used on Linux) was flagged by ML
-	# antivirus engines whatever its link flags; the C launcher scans clean. Each links its
-	# go-winres .syso (icon, VERSIONINFO, manifest).
-	x86_64-w64-mingw32-gcc -O2 -Wall -mconsole -o $(BINDIR)/$(WIN_CLINAME).exe ./cmd/launcher/main.c ./cmd/launcher/cli_windows_amd64.syso -L $(BINDIR) -l:$(LIBNAME).dll -lshell32
+	# The launchers are one minimal #![no_std] Rust crate (cmd/launcher) built three ways; each
+	# calls parseCli() in the DLL and links its go-winres .syso (icon, VERSIONINFO, manifest).
+	export PATH="$$HOME/.cargo/bin:$$PATH"
+	command -v rustup >/dev/null 2>&1 && rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true
+	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
+	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/cli_windows_amd64.syso" \
+		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --target x86_64-pc-windows-gnu
+	cp ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/$(WIN_CLINAME).exe
 	# HiddifyAdmin.exe: GUI subsystem, requireAdministrator manifest and the app icon; the only
 	# binary that triggers a UAC prompt (VPN service install).
-	x86_64-w64-mingw32-gcc -O2 -Wall -mwindows -municode -DHIDDIFY_LAUNCHER_GUI -o $(BINDIR)/HiddifyAdmin.exe ./cmd/launcher/main.c ./cmd/launcher/admin_windows_amd64.syso -L $(BINDIR) -l:$(LIBNAME).dll -lshell32
+	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
+	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/admin_windows_amd64.syso" \
+		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --features gui --target x86_64-pc-windows-gnu
+	cp ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/HiddifyAdmin.exe
 	# HiddifyCoreEngine.exe: the proxy engine's process, GUI subsystem (no console window), shown as
-	# Hiddify Core Engine with the core icon. It replaced core/Hiddify.exe, which shared the app's name.
+	# Hiddify Core Engine with the core icon.
 	rm -rf $(BINDIR)/core
-	x86_64-w64-mingw32-gcc -O2 -Wall -mwindows -municode -DHIDDIFY_LAUNCHER_GUI -o $(BINDIR)/HiddifyCoreEngine.exe ./cmd/launcher/main.c ./cmd/launcher/core_windows_amd64.syso -L $(BINDIR) -l:$(LIBNAME).dll -lshell32
+	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
+	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/core_windows_amd64.syso" \
+		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --features gui --target x86_64-pc-windows-gnu
+	cp ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/HiddifyCoreEngine.exe
 	if [ ! -f $(BINDIR)/$(LIBNAME).dll -o ! -f $(BINDIR)/$(WIN_CLINAME).exe -o ! -f $(BINDIR)/HiddifyAdmin.exe -o ! -f $(BINDIR)/HiddifyCoreEngine.exe -o ! -f $(BINDIR)/libcronet.dll ]; then \
 		echo "Error: $(LIBNAME).dll, $(WIN_CLINAME).exe, HiddifyAdmin.exe, HiddifyCoreEngine.exe or libcronet.dll missing"; \
 		exit 1; \
@@ -242,16 +251,25 @@ build-linux: prepare
 	echo "FinalTags: $$FINAL_TAGS"; \
 	GOOS=linux GOARCH=$(ARCH) $(GOBUILDLIB) -tags $${FINAL_TAGS} -o $(BINDIR)/lib/$(LIBNAME).so ./platform/desktop ;\
 	
-	echo "Core library built, now building CLI with CGO linking to core library"
-	mkdir lib
-	cp $(BINDIR)/lib/$(LIBNAME).so ./lib/$(LIBNAME).so
-
+	echo "Core library built, now building #![no_std] Rust CLI launcher linking to core library"
 	# Linked by name, not as ./lib/...: a path in DT_NEEDED is resolved against the working directory,
 	# so the CLI failed to start anywhere but its own folder (the root VPN service runs it from its data
 	# directory). By name, the $$ORIGIN/lib runpath finds the library wherever it is started.
-	GOOS=linux GOARCH=$(ARCH) CGO_LDFLAGS="-L./lib -l:$(LIBNAME).so -Wl,-rpath,\$$ORIGIN/lib -fuse-ld=lld" $(GOBUILDSRV) -o $(BINDIR)/$(CLINAME) ./cmd/bydll
-	
-	rm -rf ./lib/*.so
+	export PATH="$$HOME/.cargo/bin:$$PATH"; \
+	case "$(ARCH)-$${VARIANT:-glibc}" in \
+		amd64-musl) RUST_TARGET=x86_64-unknown-linux-musl; RUST_ENV_TRIPLE=X86_64_UNKNOWN_LINUX_MUSL ;; \
+		arm64-musl) RUST_TARGET=aarch64-unknown-linux-musl; RUST_ENV_TRIPLE=AARCH64_UNKNOWN_LINUX_MUSL ;; \
+		arm64-*)    RUST_TARGET=aarch64-unknown-linux-gnu;  RUST_ENV_TRIPLE=AARCH64_UNKNOWN_LINUX_GNU ;; \
+		*)          RUST_TARGET=x86_64-unknown-linux-gnu;   RUST_ENV_TRIPLE=X86_64_UNKNOWN_LINUX_GNU ;; \
+	esac; \
+	command -v rustup >/dev/null 2>&1 && rustup target add "$$RUST_TARGET" >/dev/null 2>&1 || true; \
+	printf '#!/bin/sh\nexec %s %s "$$@"\n' "$${CC:-cc}" "$${CGO_LDFLAGS:-}" > $(BINDIR)/.cc-linker.sh; \
+	chmod +x $(BINDIR)/.cc-linker.sh; \
+	env "CARGO_TARGET_$${RUST_ENV_TRIPLE}_LINKER=$$(cd $(BINDIR) && pwd)/.cc-linker.sh" \
+		HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR)/lib && pwd)" \
+		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --target "$$RUST_TARGET"; \
+	rm -f $(BINDIR)/.cc-linker.sh; \
+	cp ./cmd/launcher/target/"$$RUST_TARGET"/release/hiddify-launcher $(BINDIR)/$(CLINAME)
 	chmod +x $(BINDIR)/$(CLINAME)
 	if [ ! -f $(BINDIR)/lib/$(LIBNAME).so -o ! -f $(BINDIR)/$(CLINAME) ]; then \
 		echo "Error: $(LIBNAME).so or $(CLINAME) not built"; \
