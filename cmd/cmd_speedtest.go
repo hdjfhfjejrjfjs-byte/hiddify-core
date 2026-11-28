@@ -9,7 +9,11 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/protocol/socks"
 	"github.com/showwin/speedtest-go/speedtest"
 	"github.com/spf13/cobra"
 )
@@ -147,13 +151,16 @@ func formatSpeedtestRate(rate speedtest.ByteRate) string {
 }
 
 func newSpeedtestHTTPClient(proxy, userAgent string) (*http.Client, error) {
-	dialer, err := newHealthDialer(proxy)
+	if !strings.Contains(proxy, "://") {
+		proxy = "socks://" + proxy
+	}
+	socksClient, err := socks.NewClientFromURL(N.SystemDialer, proxy)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse proxy URL: %w", err)
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.Dial(network, address)
+			return socksClient.DialContext(ctx, network, metadata.ParseSocksaddr(address))
 		},
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -165,6 +172,25 @@ func newSpeedtestHTTPClient(proxy, userAgent string) (*http.Client, error) {
 			base:      transport,
 		},
 	}, nil
+}
+
+func printCheckResult(name string, ok bool, value string) {
+	mark := "✓"
+	if !ok {
+		mark = "✗"
+	}
+	if value != "" {
+		fmt.Printf("%s: %s %s\n", name, mark, value)
+		return
+	}
+	fmt.Printf("%s: %s\n", name, mark)
+}
+
+func formatDuration(d time.Duration) string {
+	if d < time.Millisecond {
+		return d.Round(time.Microsecond).String()
+	}
+	return d.Round(time.Millisecond).String()
 }
 
 type speedtestUserAgentTransport struct {
