@@ -52,7 +52,7 @@ EMBED_LDFLAGS=
 ifneq ($(strip $(HIDDIFY_SECRET_KEY)),)
 EMBED_LDFLAGS+=-X github.com/sagernet/sing-box/hiddify/secret.Key=$(strip $(HIDDIFY_SECRET_KEY))
 ifneq ($(strip $(PSIPHON_CONFIG)),)
-PSIPHON_CONFIG_ENCRYPTED:=$(shell go run ./cmd/internal/encryptconfig)
+PSIPHON_CONFIG_ENCRYPTED:=$(shell PATH="$$HOME/.cargo/bin:$$PATH" cargo run --quiet --release --manifest-path ./cmd/internal/encryptconfig/Cargo.toml)
 ifeq ($(PSIPHON_CONFIG_ENCRYPTED),)
 $(error failed to encrypt PSIPHON_CONFIG)
 endif

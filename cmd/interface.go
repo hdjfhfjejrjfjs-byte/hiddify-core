@@ -29,7 +29,6 @@ var mainCommand = &cobra.Command{
 
 func init() {
 	mainCommand.AddCommand(commandService)
-	mainCommand.AddCommand(commandGenerateCertification)
 
 	mainCommand.PersistentFlags().StringVarP(&workingDir, "directory", "D", "", "set working directory")
 	mainCommand.PersistentFlags().BoolVarP(&disableColor, "disable-color", "", false, "disable color output")

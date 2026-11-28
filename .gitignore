@@ -24,6 +24,7 @@ node_modules
 # the old WRT hash job committed the downloaded release tarball; never again
 /hiddify-core.tar.gz
 /cmd/launcher/target
+/cmd/internal/encryptconfig/target
 /build
 /archive/
 
