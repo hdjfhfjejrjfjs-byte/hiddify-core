@@ -1,4 +1,5 @@
-//go:build windows
+//go:build ignore
+// Original build tag: //go:build windows
 
 package hcore
 

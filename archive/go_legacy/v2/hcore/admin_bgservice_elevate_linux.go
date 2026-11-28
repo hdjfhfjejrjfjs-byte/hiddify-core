@@ -1,4 +1,5 @@
-//go:build linux && !android
+//go:build ignore
+// Original build tag: //go:build linux && !android
 
 package hcore
 

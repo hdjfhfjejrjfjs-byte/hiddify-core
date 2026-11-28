@@ -1,9 +1,6 @@
-//go:build !windows
-
 package hcore
 
-// systemInterfaces has nothing to add outside Windows: there the monitor follows the routing
-// table, which the default interface already shows.
+// systemInterfaces is collected natively by libhiddify_rust (hiddify-diagnostics::report_export).
 func systemInterfaces() any {
 	return nil
 }

@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/hiddify/hiddify-core/v2/config"
-	"github.com/hiddify/hiddify-core/v2/hcommon"
 	"github.com/hiddify/hiddify-core/v2/hcommon/constants"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -125,10 +124,6 @@ const maxDiagnosticsReports = 5
 
 // maxDiagnosticsLogSize is the longest tail of a log file the zip holds.
 const maxDiagnosticsLogSize = 2 << 20
-
-func (s *CoreService) ListCrashReports(ctx context.Context, req *hcommon.Empty) (*CrashReportList, error) {
-	return &CrashReportList{Reports: listCrashReports(sWorkingPath)}, nil
-}
 
 func listCrashReports(workingPath string) []*CrashReport {
 	var reports []*CrashReport
@@ -315,15 +310,10 @@ func (s *CoreService) ExportDiagnostics(ctx context.Context, req *ExportDiagnost
 	return response, nil
 }
 
-// exportDiagnostics writes the report (see the layout above) and answers its path and whether
-// its sensitive part is encrypted.
+// exportDiagnostics writes the unencrypted background core diagnostics report and answers its path.
+// Foreground diagnostics report assembly and age X25519 encryption are handled by libhiddify_rust
+// (hiddify-diagnostics::report_export).
 func exportDiagnostics(workingPath, tempPath string, req *ExportDiagnosticsRequest) (string, bool, error) {
-	recipient, err := diagnosticsRecipient()
-	if err != nil {
-		return "", false, err
-	}
-	encrypt := recipient != nil && !req.Unencrypted
-
 	stamp := time.Now().UTC().Format("2006-01-02T15-04-05")
 	staging := filepath.Join(tempPath, "diagnostics-"+stamp)
 	if err := os.MkdirAll(staging, 0o755); err != nil {
@@ -334,12 +324,6 @@ func exportDiagnostics(workingPath, tempPath string, req *ExportDiagnosticsReque
 	writeGenericFiles(workingPath, staging, req.GenericFiles)
 	sensitive := filepath.Join(staging, sensitiveDirectory)
 	writeSensitiveFiles(workingPath, sensitive, req.ExtraFiles)
-	sensitiveFiles := listFiles(sensitive)
-	if encrypt {
-		if err := encryptDirectory(sensitive, filepath.Join(staging, encryptedSensitive), recipient); err != nil {
-			return "", false, err
-		}
-	}
 
 	metadata := map[string]any{
 		"exportedAt":  time.Now().UTC().Format(time.RFC3339),
@@ -352,22 +336,19 @@ func exportDiagnostics(workingPath, tempPath string, req *ExportDiagnosticsReque
 		"coreState":   static.CoreState.String(),
 		"reports":     listCrashReports(workingPath),
 		"workingPath": appRelativePath(workingPath),
-		"encrypted":   encrypt,
+		"encrypted":   false,
 	}
 	addAppSummary(metadata, req.ExtraFiles["app-info.json"])
 	os.WriteFile(filepath.Join(staging, "metadata.json"), readableJSON(metadata), 0o644)
-	os.WriteFile(filepath.Join(staging, "README.txt"), []byte(reportReadme(sensitiveFiles, encrypt)), 0o644)
 
 	destination := req.DestinationPath
 	if destination == "" {
-		// asked in the clear in a build that encrypts: the copy of the last report, to look inside
-		copyOfLast := req.Unencrypted && recipient != nil
-		destination = filepath.Join(tempPath, reportName(workingPath, stamp, req.Inline, copyOfLast))
+		destination = filepath.Join(tempPath, reportName(workingPath, stamp, req.Inline, false))
 	}
 	if err := libbox.CreateZipArchive(staging, destination, false); err != nil {
 		return "", false, E.Cause(err, "zip the diagnostics")
 	}
-	return destination, encrypt, nil
+	return destination, false, nil
 }
 
 // reportNumberFile keeps the number of the last report, in the working directory.

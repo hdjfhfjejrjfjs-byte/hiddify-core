@@ -2,7 +2,6 @@ package hcore
 
 import (
 	"archive/zip"
-	"bytes"
 	"encoding/json"
 	"io"
 	"maps"
@@ -12,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"filippo.io/age"
 	"github.com/stretchr/testify/require"
 )
 
@@ -131,84 +129,6 @@ func TestLiveCrashFilesHaveSetupStderrNames(t *testing.T) {
 	require.Contains(t, liveCrashFiles, "data/stderrGRPC_NORMAL.log")
 	require.Contains(t, liveCrashFiles, "data/stderrGRPC_BACKGROUND_INSECURE.log")
 	require.NotContains(t, liveCrashFiles, "data/stderr1.log")
-}
-
-// zipFiles is every file of the zip in content, by name without the root folder.
-func zipFiles(t *testing.T, content []byte) map[string][]byte {
-	reader, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
-	require.NoError(t, err)
-	files := map[string][]byte{}
-	for _, file := range reader.File {
-		if strings.HasSuffix(file.Name, "/") {
-			continue
-		}
-		opened, err := file.Open()
-		require.NoError(t, err)
-		data, err := io.ReadAll(opened)
-		opened.Close()
-		require.NoError(t, err)
-		files[strings.SplitN(file.Name, "/", 2)[1]] = data
-	}
-	return files
-}
-
-func TestExportDiagnosticsEncryptsTheSensitivePart(t *testing.T) {
-	identity, err := age.GenerateX25519Identity()
-	require.NoError(t, err)
-	previous := diagnosticsPublicKey
-	diagnosticsPublicKey = identity.Recipient().String()
-	defer func() { diagnosticsPublicKey = previous }()
-
-	working, temp := t.TempDir(), t.TempDir()
-	writeTestFile(t, filepath.Join(working, "data", "box.log"), "INFO a secret log line from 5.6.7.8\n")
-	appInfo := []byte(`{"app":{"version":"5.9.3"},"settings":{"mode":"tun","window_size":"<set>"}}`)
-
-	writeTestFile(t, filepath.Join(working, "data", "goroutines-grpc_normal.txt"), "goroutine 1 [running]:\nmain.main()\n")
-	keepPreviousGoroutineSnapshot(working, SetupMode_GRPC_NORMAL)
-	appCrash := []byte("StateError: boom\n#0 main (package:hiddify/main.dart:10)\n")
-	path, encrypted, err := exportDiagnostics(working, temp, &ExportDiagnosticsRequest{
-		ExtraFiles:   map[string][]byte{"app-info.json": appInfo},
-		GenericFiles: map[string][]byte{"app-crash-1.txt": appCrash},
-	})
-	require.NoError(t, err)
-	require.True(t, encrypted)
-	require.True(t, strings.HasSuffix(path, ".zip") && !strings.HasSuffix(path, "-unencrypted.zip"), path)
-	report, err := os.ReadFile(path)
-	require.NoError(t, err)
-	files := zipFiles(t, report)
-	require.ElementsMatch(t, []string{"metadata.json", "README.txt", "sensitive.encrypted.age", "goroutines/goroutines-grpc_normal.previous.txt", "app/app-crash-1.txt"}, slices.Collect(maps.Keys(files)))
-	require.Equal(t, appCrash, files["app/app-crash-1.txt"], "the app's exception stays readable")
-	require.NotContains(t, string(report), "secret log line")
-	require.Contains(t, string(files["metadata.json"]), `"version": "5.9.3"`)
-	require.Contains(t, string(files["metadata.json"]), `"encrypted": true`)
-	require.Contains(t, string(files["metadata.json"]), `"window_size": "<set>"`, "plain UTF-8, not \\u003c")
-	require.Contains(t, string(files["README.txt"]), "    logs/box.log\n")
-
-	plain, err := age.Decrypt(bytes.NewReader(files["sensitive.encrypted.age"]), identity)
-	require.NoError(t, err)
-	content, err := io.ReadAll(plain)
-	require.NoError(t, err)
-	sensitive := zipFiles(t, content)
-	require.Contains(t, string(sensitive["logs/box.log"]), "secret log line from <ipv4>", "scrubbed, then encrypted")
-	require.Equal(t, appInfo, sensitive["app/app-info.json"])
-
-	// asked unencrypted, for the user to look at
-	path, encrypted, err = exportDiagnostics(working, temp, &ExportDiagnosticsRequest{Unencrypted: true})
-	require.NoError(t, err)
-	require.False(t, encrypted)
-	require.True(t, strings.HasSuffix(path, "-unencrypted.zip"), path)
-	report, _ = os.ReadFile(path)
-	files = zipFiles(t, report)
-	require.Contains(t, files, "sensitive/logs/box.log")
-	require.Contains(t, string(files["README.txt"]), "NOT encrypted")
-}
-
-func TestExportDiagnosticsRefusesAKeyThatIsNotAge(t *testing.T) {
-	previous := diagnosticsPublicKey
-	diagnosticsPublicKey = "not-an-age-key"
-	defer func() { diagnosticsPublicKey = previous }()
-	_, _, err := exportDiagnostics(t.TempDir(), t.TempDir(), &ExportDiagnosticsRequest{})
-	require.Error(t, err)
 }
 
 func TestReportNamesCountUpAndTheCopyKeepsItsNumber(t *testing.T) {

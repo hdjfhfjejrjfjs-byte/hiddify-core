@@ -32,8 +32,6 @@ var leftovers struct {
 	access sync.Mutex
 	// what the running engine changed, and what the config being applied will change
 	running, applying engineLeftovers
-	// set by EnableUserSystemProxy, for a root core's engine
-	userProxy string
 }
 
 // engineLeftovers is what an engine's config changes in the host.
@@ -100,13 +98,6 @@ func engineClosed() {
 	writeLeftoversLocked()
 }
 
-func markUserSystemProxy(address string) {
-	leftovers.access.Lock()
-	defer leftovers.access.Unlock()
-	leftovers.userProxy = address
-	writeLeftoversLocked()
-}
-
 func routingTuns(options *option.Options) []tunLeftover {
 	if runtime.GOOS != "linux" || options == nil {
 		return nil
@@ -129,7 +120,7 @@ func routingTuns(options *option.Options) []tunLeftover {
 
 func writeLeftoversLocked() {
 	var addresses []string
-	for _, address := range []string{leftovers.running.proxy, leftovers.applying.proxy, leftovers.userProxy} {
+	for _, address := range []string{leftovers.running.proxy, leftovers.applying.proxy} {
 		if address != "" && !slices.Contains(addresses, address) {
 			addresses = append(addresses, address)
 		}
