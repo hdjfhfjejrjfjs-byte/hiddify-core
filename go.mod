@@ -17,7 +17,6 @@ require (
 	github.com/sagernet/sing-box v1.13.0
 	github.com/sagernet/sing-tun v0.9.7-0.20261023115453-611d83b7a57b
 	github.com/sagernet/wireguard-go v0.0.8-0.20261022215849-fdf0ad046586
-	github.com/showwin/speedtest-go v1.7.10
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	github.com/wlynxg/anet v0.0.5
