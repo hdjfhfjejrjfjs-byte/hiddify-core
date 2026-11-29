@@ -265,6 +265,174 @@ func ParseProfile(content []byte, useXrayWhenPossible, fullConfig bool) (*Profil
 	return plan, nil
 }
 
+type BuildConfigContext struct {
+	OS                    string `json:"os"`
+	IsAdmin               bool   `json:"is_admin"`
+	HostHasIPv4           bool   `json:"host_has_ipv4"`
+	IPv6Supported         bool   `json:"ipv6_supported"`
+	AutoRedirectAvailable bool   `json:"auto_redirect_available"`
+	SystemTLSEngine       string `json:"system_tls_engine"`
+	ClashAPISecret        string `json:"clash_api_secret,omitempty"`
+	SkipDNSBlockCheck     bool   `json:"skip_dns_block_check,omitempty"`
+}
+
+func BuildConfig(inputSingboxJSON []byte, optionsJSON []byte, ctx BuildConfigContext) (configJSON []byte, warnings []string, err error) {
+	var resp struct {
+		ConfigB64 string   `json:"config_b64"`
+		Warnings  []string `json:"warnings"`
+	}
+	if err := invokeJSON("build_config", map[string]any{
+		"input_b64":    base64.StdEncoding.EncodeToString(inputSingboxJSON),
+		"options_json": string(optionsJSON),
+		"context":      ctx,
+	}, &resp); err != nil {
+		return nil, nil, err
+	}
+	decoded, err := base64.StdEncoding.DecodeString(resp.ConfigB64)
+	if err != nil {
+		return nil, nil, err
+	}
+	return decoded, resp.Warnings, nil
+}
+
+func PatchWarpParse(configJSON []byte) ([]byte, error) {
+	var resp struct {
+		ConfigB64 string `json:"config_b64"`
+	}
+	if err := invokeJSON("patch_warp_parse", map[string]any{
+		"config_b64": base64.StdEncoding.EncodeToString(configJSON),
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(resp.ConfigB64)
+}
+
+type KeepTopInspection struct {
+	UserTags   []string `json:"user_tags"`
+	LazyTags   []string `json:"lazy_tags"`
+	ChosenTags []string `json:"chosen_tags"`
+}
+
+func KeepTopInspect(configJSON []byte, chosen []string) (*KeepTopInspection, error) {
+	if chosen == nil {
+		chosen = []string{}
+	}
+	var resp KeepTopInspection
+	if err := invokeJSON("keep_top_inspect", map[string]any{
+		"config_b64": base64.StdEncoding.EncodeToString(configJSON),
+		"chosen":     chosen,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func KeepOnlyProxies(configJSON []byte, keep []string) (updated []byte, dropped int, err error) {
+	if keep == nil {
+		keep = []string{}
+	}
+	var resp struct {
+		ConfigB64 string `json:"config_b64"`
+		Dropped   int    `json:"dropped"`
+	}
+	if err := invokeJSON("keep_only_proxies", map[string]any{
+		"config_b64": base64.StdEncoding.EncodeToString(configJSON),
+		"keep":       keep,
+	}, &resp); err != nil {
+		return nil, 0, err
+	}
+	decoded, err := base64.StdEncoding.DecodeString(resp.ConfigB64)
+	if err != nil {
+		return nil, 0, err
+	}
+	return decoded, resp.Dropped, nil
+}
+
+func ApplyKeepTop(configJSON []byte, optionsJSON []byte, candidates []string) (updated []byte, managed int, err error) {
+	if candidates == nil {
+		candidates = []string{}
+	}
+	var resp struct {
+		ConfigB64 string `json:"config_b64"`
+		Managed   int    `json:"managed"`
+	}
+	if err := invokeJSON("apply_keep_top", map[string]any{
+		"config_b64":   base64.StdEncoding.EncodeToString(configJSON),
+		"options_json": string(optionsJSON),
+		"candidates":   candidates,
+	}, &resp); err != nil {
+		return nil, 0, err
+	}
+	decoded, err := base64.StdEncoding.DecodeString(resp.ConfigB64)
+	if err != nil {
+		return nil, 0, err
+	}
+	return decoded, resp.Managed, nil
+}
+
+func ProxyDetails(configJSON []byte) (map[string]string, error) {
+	var resp struct {
+		Details map[string]string `json:"details"`
+	}
+	if err := invokeJSON("proxy_details", map[string]any{
+		"config_b64": base64.StdEncoding.EncodeToString(configJSON),
+	}, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Details == nil {
+		resp.Details = map[string]string{}
+	}
+	return resp.Details, nil
+}
+
+type SystemProxyInfo struct {
+	Found        bool
+	Address      string
+	SupportSOCKS bool
+	UpdatedJSON  []byte
+}
+
+func SystemProxyOp(configJSON []byte, take bool) (*SystemProxyInfo, error) {
+	var resp struct {
+		Found        bool   `json:"found"`
+		Address      string `json:"address"`
+		SupportSOCKS bool   `json:"support_socks"`
+		ConfigB64    string `json:"config_b64"`
+	}
+	if err := invokeJSON("system_proxy_op", map[string]any{
+		"config_b64": base64.StdEncoding.EncodeToString(configJSON),
+		"take":       take,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	var updated []byte
+	if take && resp.ConfigB64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(resp.ConfigB64)
+		if err != nil {
+			return nil, err
+		}
+		updated = decoded
+	}
+	return &SystemProxyInfo{
+		Found:        resp.Found,
+		Address:      resp.Address,
+		SupportSOCKS: resp.SupportSOCKS,
+		UpdatedJSON:  updated,
+	}, nil
+}
+
+func DropAutoRedirect(configJSON []byte) ([]byte, error) {
+	var resp struct {
+		ConfigB64 string `json:"config_b64"`
+	}
+	if err := invokeJSON("drop_auto_redirect", map[string]any{
+		"config_b64": base64.StdEncoding.EncodeToString(configJSON),
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(resp.ConfigB64)
+}
+
 // ============================================================================
 // Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client
 // ============================================================================

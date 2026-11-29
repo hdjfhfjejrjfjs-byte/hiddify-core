@@ -223,6 +223,249 @@ pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
             }))
         }
 
+        "build_config" => {
+            #[derive(Deserialize)]
+            struct Req {
+                input_b64: String,
+                options_json: String,
+                #[serde(default)]
+                context: hiddify_config_conv::builder::options::BuildContext,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let input_bytes = match B64_STD.decode(&parsed.input_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode input_b64: {e}")),
+            };
+            let hopt: hiddify_config_conv::builder::options::HiddifyOptions =
+                match serde_json::from_str(&parsed.options_json) {
+                    Ok(o) => o,
+                    Err(e) => return err_json(format!("decode options_json: {e}")),
+                };
+            match hiddify_config_conv::builder::build_config(&input_bytes, &hopt, &parsed.context) {
+                Ok(res) => ok_json(json!({
+                    "config_b64": B64_STD.encode(res.config_json.as_bytes()),
+                    "warnings": res.warnings,
+                })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "patch_warp_parse" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            let mut doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return err_json(format!("parse config JSON: {e}")),
+            };
+            hiddify_config_conv::builder::outbounds::patch_warp_parse(&mut doc);
+            match serde_json::to_vec(&doc) {
+                Ok(out) => ok_json(json!({ "config_b64": B64_STD.encode(out) })),
+                Err(e) => err_json(e.to_string()),
+            }
+        }
+
+        "keep_top_inspect" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+                #[serde(default)]
+                chosen: Vec<String>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            let doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return err_json(format!("parse config JSON: {e}")),
+            };
+            let user_tags = hiddify_config_conv::builder::keep_top::user_proxy_tags(&doc);
+            let lazy_tags = hiddify_config_conv::builder::keep_top::lazy_proxy_tags(&doc);
+            let chosen_tags =
+                hiddify_config_conv::builder::keep_top::chosen_proxies(&doc, &parsed.chosen);
+            ok_json(json!({
+                "user_tags": user_tags,
+                "lazy_tags": lazy_tags,
+                "chosen_tags": chosen_tags,
+            }))
+        }
+
+        "keep_only_proxies" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+                #[serde(default)]
+                keep: Vec<String>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            let mut doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return err_json(format!("parse config JSON: {e}")),
+            };
+            let dropped =
+                hiddify_config_conv::builder::keep_top::keep_only_proxies(&mut doc, &parsed.keep);
+            match serde_json::to_vec(&doc) {
+                Ok(out) => ok_json(json!({
+                    "config_b64": B64_STD.encode(out),
+                    "dropped": dropped,
+                })),
+                Err(e) => err_json(e.to_string()),
+            }
+        }
+
+        "apply_keep_top" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+                options_json: String,
+                #[serde(default)]
+                candidates: Vec<String>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            let mut doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return err_json(format!("parse config JSON: {e}")),
+            };
+            let hopt: hiddify_config_conv::builder::options::HiddifyOptions =
+                match serde_json::from_str(&parsed.options_json) {
+                    Ok(o) => o,
+                    Err(e) => return err_json(format!("decode options_json: {e}")),
+                };
+            let managed = hiddify_config_conv::builder::keep_top::apply_keep_top(
+                &mut doc,
+                &hopt,
+                &parsed.candidates,
+            );
+            match serde_json::to_vec(&doc) {
+                Ok(out) => ok_json(json!({
+                    "config_b64": B64_STD.encode(out),
+                    "managed": managed,
+                })),
+                Err(e) => err_json(e.to_string()),
+            }
+        }
+
+        "proxy_details" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            let doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return err_json(format!("parse config JSON: {e}")),
+            };
+            let details = hiddify_config_conv::builder::outbounds::proxy_details_from_doc(&doc);
+            ok_json(json!({ "details": details }))
+        }
+
+        "system_proxy_op" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+                #[serde(default)]
+                take: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            let mut doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return err_json(format!("parse config JSON: {e}")),
+            };
+            let target =
+                hiddify_config_conv::builder::inbounds::system_proxy_op(&mut doc, parsed.take);
+            let out_b64 = if parsed.take {
+                match serde_json::to_vec(&doc) {
+                    Ok(out) => B64_STD.encode(out),
+                    Err(e) => return err_json(e.to_string()),
+                }
+            } else {
+                String::new()
+            };
+            match target {
+                Some(t) => ok_json(json!({
+                    "found": true,
+                    "address": t.address,
+                    "support_socks": t.support_socks,
+                    "config_b64": out_b64,
+                })),
+                None => ok_json(json!({
+                    "found": false,
+                    "address": "",
+                    "support_socks": false,
+                    "config_b64": out_b64,
+                })),
+            }
+        }
+
+        "drop_auto_redirect" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            let mut doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return err_json(format!("parse config JSON: {e}")),
+            };
+            hiddify_config_conv::builder::inbounds::drop_auto_redirect(&mut doc);
+            match serde_json::to_vec(&doc) {
+                Ok(out) => ok_json(json!({ "config_b64": B64_STD.encode(out) })),
+                Err(e) => err_json(e.to_string()),
+            }
+        }
+
         // --------------------------------------------------------------------
         // Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client
         // --------------------------------------------------------------------

@@ -6,6 +6,7 @@
 //! - Duplicate proxy/group tag numbering (`duplicates`)
 //! - Stable proxy tags & canonical SHA-256 fingerprinting (`stable_tags`)
 
+pub mod builder;
 pub mod clash;
 pub mod duplicates;
 pub mod parse_profile;

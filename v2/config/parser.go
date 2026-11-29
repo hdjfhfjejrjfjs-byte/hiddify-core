@@ -11,7 +11,6 @@ import (
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/batch"
 	"github.com/sagernet/sing/service"
 )
 
@@ -93,7 +92,7 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 			}
 			continue
 		}
-		options, parseErr := patchConfigStr(ctx, cand.SingboxJSON, cand.Parser, configOpt)
+		options, parseErr := patchConfigStr(ctx, cand.SingboxJSON, cand.Parser)
 		if parseErr == nil {
 			return options, nil
 		}
@@ -111,38 +110,19 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 	return nil, errors.New("unable to determine config format")
 }
 
-func patchConfigStr(ctx context.Context, content []byte, name string, configOpt *HiddifyOptions) (*option.Options, error) {
+func patchConfigStr(ctx context.Context, content []byte, name string) (*option.Options, error) {
 	ctx = ensureSingboxContext(ctx)
-	options := option.Options{}
-	err := options.UnmarshalJSONContext(ctx, content)
+	patched, err := rustbridge.PatchWarpParse(content)
 	if err != nil {
+		return nil, fmt.Errorf("[Warp] patch warp error: %w", err)
+	}
+	options := option.Options{}
+	if err := options.UnmarshalJSONContext(ctx, patched); err != nil {
 		return nil, fmt.Errorf("[SingboxParser] unmarshal error: %w", err)
 	}
-	return patchConfigOptions(ctx, &options, name, configOpt)
-}
-
-func patchConfigOptions(ctx context.Context, options *option.Options, name string, configOpt *HiddifyOptions) (*option.Options, error) {
 	// dns outbounds were removed in sing-box 1.13; drop them instead of keeping invalid placeholders
 	options.Outbounds = slices.DeleteFunc(options.Outbounds, isDNSOutbound)
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[*option.Endpoint](2))
-	for _, base := range options.Endpoints {
-		out := base
-		b.Go(base.Tag, func() (*option.Endpoint, error) {
-			err := patchWarp(&out, configOpt, false, nil)
-			if err != nil {
-				return nil, fmt.Errorf("[Warp] patch warp error: %w", err)
-			}
-			return &out, nil
-		})
-	}
-	if res, err := b.WaitAndGetResult(); err != nil {
-		return nil, err
-	} else {
-		for i, base := range options.Endpoints {
-			options.Endpoints[i] = *res[base.Tag].Value
-		}
-	}
-	return validateResult(ctx, options, name)
+	return validateResult(ctx, &options, name)
 }
 
 func validateResult(ctx context.Context, options *option.Options, name string) (*option.Options, error) {

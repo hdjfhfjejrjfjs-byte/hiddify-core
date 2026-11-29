@@ -500,6 +500,8 @@ name = "hiddify-config-conv"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "getrandom",
+ "hiddify-warp",
  "regex",
  "rustls",
  "rustls-pki-types",

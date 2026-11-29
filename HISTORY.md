@@ -27,6 +27,12 @@ New
 
 Fix
 ~~~
+- Migrate the `v2/config` sing-box configuration builder pipeline (inbounds,
+  outbounds, chain hops, DNS groups/IPv6-only adaptation, proto3 route rules,
+  WARP/WireGuard-in-WireGuard patching, TLS engine selection, keep-top, proxy
+  details, and system-proxy delegation) into Rust (`hiddify-config-conv`), add
+  an offline `hiddify-core-rs build` CLI subcommand, and move all `v2/config`
+  tests into decoupled black-box tests under `tests/`. [hiddify]
 - Migrate local mTLS self-signed certificate generation/loopback SAN checks
   (`v2/hutils/cert.go`), unified cross-platform leftover system-proxy
   restoration (`v2/hcore/system_proxy_restore.go`), and atomic per-key JSON

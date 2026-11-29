@@ -11,6 +11,8 @@ wasm = []
 
 [dependencies]
 base64 = "0.22"
+getrandom = "0.2"
+hiddify-warp = { path = "../hiddify-warp" }
 regex = "1.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-pki-types = "1"

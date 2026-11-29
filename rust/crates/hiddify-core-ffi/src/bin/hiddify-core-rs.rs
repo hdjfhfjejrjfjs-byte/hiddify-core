@@ -215,8 +215,161 @@ fn main() {
         }
         return;
     }
-    eprintln!("usage: hiddify-core-rs <call <op> | warp | parse --xray [-o <out>] <in> | restore-system-proxy <addr> | strip-macho-unwind <lib.a> | admin_bgservice <subcmd> | tunnel <subcmd>>");
+    if args.len() >= 2 && args[1] == "build" {
+        match run_build_cli(&args[2..]) {
+            Ok(code) => process::exit(code),
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+        }
+    }
+    eprintln!("usage: hiddify-core-rs <call <op> | build -c <cfg> [-d <opts.json>] [-o <out>] | warp | parse --xray [-o <out>] <in> | restore-system-proxy <addr> | strip-macho-unwind <lib.a> | admin_bgservice <subcmd> | tunnel <subcmd>>");
     process::exit(2);
+}
+
+fn run_build_cli(args: &[String]) -> Result<i32, String> {
+    use hiddify_config_conv::builder::options::{BuildContext, HiddifyOptions};
+
+    let mut config_path: Option<String> = None;
+    let mut options_path: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut hopt = HiddifyOptions::default_hiddify_options();
+    let mut flag_overrides: Vec<(String, String)> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+        match arg {
+            "-c" | "--config" => config_path = Some(next_val(&mut i, arg)?),
+            "-d" | "--hiddify" => options_path = Some(next_val(&mut i, arg)?),
+            "-o" | "--output" => output_path = Some(next_val(&mut i, arg)?),
+            "--full-config" => flag_overrides.push(("full-config".into(), "true".into())),
+            "--tun" => flag_overrides.push(("tun".into(), "true".into())),
+            "--tun-service" => flag_overrides.push(("tun-service".into(), "true".into())),
+            "--system-proxy" => flag_overrides.push(("system-proxy".into(), "true".into())),
+            "--router" => flag_overrides.push(("router".into(), "true".into())),
+            "--fragment" => flag_overrides.push(("fragment".into(), "true".into())),
+            "--mixed-sni-case" => flag_overrides.push(("mixed-sni-case".into(), "true".into())),
+            "--log" => {
+                let v = next_val(&mut i, arg)?;
+                flag_overrides.push(("log".into(), v));
+            }
+            "--in-proxy-port" => {
+                let v = next_val(&mut i, arg)?;
+                flag_overrides.push(("in-proxy-port".into(), v));
+            }
+            "--fragment-size" => {
+                let v = next_val(&mut i, arg)?;
+                flag_overrides.push(("fragment-size".into(), v));
+            }
+            "--fragment-sleep" => {
+                let v = next_val(&mut i, arg)?;
+                flag_overrides.push(("fragment-sleep".into(), v));
+            }
+            s if s.starts_with('-') => return Err(format!("unknown flag for build: {s}")),
+            s => {
+                if config_path.is_none() {
+                    config_path = Some(s.to_string());
+                } else {
+                    return Err(format!("unexpected positional argument: {s}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(cfg_path) = config_path else {
+        return Err("usage: hiddify-core-rs build -c <config> [-d <hiddify.json>] [-o <out>]".into());
+    };
+    if let Some(opt_path) = options_path {
+        let raw = fs::read_to_string(&opt_path).map_err(|e| format!("read {opt_path}: {e}"))?;
+        hopt = HiddifyOptions::from_json_with_defaults(&raw)?;
+    }
+    for (k, v) in flag_overrides {
+        match k.as_str() {
+            "full-config" => hopt.enable_full_config = true,
+            "tun" => hopt.enable_tun = true,
+            "tun-service" => hopt.enable_tun_service = true,
+            "system-proxy" => hopt.set_system_proxy = true,
+            "router" => hopt.router_mode = true,
+            "fragment" => hopt.tls_tricks.enable_fragment = true,
+            "mixed-sni-case" => hopt.tls_tricks.mixed_sni_case = true,
+            "log" => hopt.log_level = v,
+            "in-proxy-port" => {
+                hopt.mixed_port = v
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --in-proxy-port {v}: {e}"))?;
+            }
+            "fragment-size" => hopt.tls_tricks.fragment_size = v,
+            "fragment-sleep" => hopt.tls_tricks.fragment_sleep = v,
+            _ => {}
+        }
+    }
+
+    let raw_input = fs::read(&cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;
+    let plan = hiddify_config_conv::parse_profile(
+        &raw_input,
+        hopt.use_xray_core_when_possible,
+        hopt.enable_full_config,
+    );
+    if let Some(fatal) = plan.fatal_error {
+        return Err(fatal);
+    }
+    let mut singbox_json: Option<String> = None;
+    let mut last_err: Option<String> = plan.singbox_error;
+    for cand in plan.candidates {
+        if let Some(err) = cand.error {
+            if cand.terminal {
+                return Err(err);
+            }
+            if last_err.is_none() {
+                last_err = Some(err);
+            }
+            continue;
+        }
+        if let Some(json_str) = cand.singbox_json {
+            singbox_json = Some(json_str);
+            break;
+        }
+    }
+    let Some(mut input_str) = singbox_json else {
+        return Err(last_err.unwrap_or_else(|| "unable to determine config format".into()));
+    };
+    if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&input_str) {
+        hiddify_config_conv::builder::outbounds::patch_warp_parse(&mut doc);
+        if let Ok(s) = serde_json::to_string(&doc) {
+            input_str = s;
+        }
+    }
+
+    let is_admin = hiddify_service_ctl::elevate::is_admin();
+    let ctx = BuildContext {
+        is_admin,
+        host_has_ipv4: hiddify_service_ctl::host_net::host_has_ipv4(),
+        ipv6_supported: cfg!(any(target_os = "macos", target_os = "ios"))
+            || std::net::TcpListener::bind("[::1]:0").is_ok(),
+        auto_redirect_available: cfg!(all(target_os = "linux", not(target_os = "android")))
+            && is_admin,
+        ..BuildContext::default()
+    };
+    let built = hiddify_config_conv::builder::build_config(input_str.as_bytes(), &hopt, &ctx)?;
+    if let Some(dest) = output_path {
+        fs::write(&dest, built.config_json.as_bytes())
+            .map_err(|e| format!("write {dest}: {e}"))?;
+        println!("result successfully written to  {dest}");
+    } else {
+        io::stdout()
+            .write_all(built.config_json.as_bytes())
+            .map_err(|e| format!("write stdout: {e}"))?;
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
