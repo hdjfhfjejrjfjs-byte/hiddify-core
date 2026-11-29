@@ -1,9 +1,11 @@
-//! Host network preparation/restoration for Linux router mode (`router_host_linux.go`)
-//! and leftover system-proxy restoration on macOS (`system_proxy_restore_darwin.go`).
+//! Host network preparation/restoration for Linux router mode (`router_host_linux.go`),
+//! leftover system-proxy restoration on macOS (`system_proxy_restore_darwin.go`), and
+//! cross-platform host network interface probing (`GetLANIP`, `hostHasIPv4`, diagnostics).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 use std::sync::{Mutex, OnceLock};
@@ -307,6 +309,435 @@ pub fn restore_system_proxy_darwin(address: &str) -> Result<(), String> {
     }
 }
 
+// ============================================================================
+// Cross-platform host network interface probing
+// (`v2/hcore/commands.go:GetLANIP`, `v2/config/ipv6_only.go:hostHasIPv4`,
+//  and non-sensitive interface summary for `diagnostics_network.go`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInterface {
+    pub name: String,
+    pub is_up: bool,
+    pub is_loopback: bool,
+    pub is_point_to_point: bool,
+    pub ipv4_addrs: Vec<Ipv4Addr>,
+    pub ipv6_addrs: Vec<Ipv6Addr>,
+}
+
+/// Non-sensitive interface summary (names and address counts only, never raw IPs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInterfaceSummary {
+    pub name: String,
+    pub up: bool,
+    pub ipv4: usize,
+    pub ipv6: usize,
+}
+
+fn is_vpn_or_tunnel_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("tun")
+        || lower.contains("tap")
+        || lower.contains("wintun")
+        || lower.contains("utun")
+        || lower.contains("vpn")
+        || lower.contains("ppp")
+}
+
+fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+/// Matches Go's `tunIPv4Network = netip.MustParsePrefix("172.19.0.0/28")`.
+fn is_tun_ipv4_network(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 172 && o[1] == 19 && o[2] == 0 && (o[3] & 0xF0) == 0
+}
+
+/// Pure selection logic equivalent to `v2/hcore/commands.go:GetLANIP`.
+pub fn find_lan_ip_from(ifaces: &[HostInterface]) -> String {
+    for iface in ifaces {
+        if !iface.is_up || iface.is_loopback || iface.is_point_to_point {
+            continue;
+        }
+        if is_vpn_or_tunnel_name(&iface.name) {
+            continue;
+        }
+        for &ip in &iface.ipv4_addrs {
+            if ip.is_loopback() {
+                continue;
+            }
+            if is_rfc1918_ipv4(ip) {
+                return ip.to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+/// Pure check equivalent to `v2/config/ipv6_only.go:hostHasIPv4`.
+pub fn host_has_ipv4_from(ifaces: &[HostInterface]) -> bool {
+    for iface in ifaces {
+        if !iface.is_up || iface.is_loopback {
+            continue;
+        }
+        for &ip in &iface.ipv4_addrs {
+            if !ip.is_loopback() && !ip.is_link_local() && !is_tun_ipv4_network(ip) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure summary logic for `network.json` diagnostics (excludes loopback and raw IPs).
+pub fn summarize_host_interfaces(ifaces: &[HostInterface]) -> Vec<HostInterfaceSummary> {
+    ifaces
+        .iter()
+        .filter(|i| !i.is_loopback && (i.is_up || !i.ipv4_addrs.is_empty() || !i.ipv6_addrs.is_empty()))
+        .map(|i| HostInterfaceSummary {
+            name: i.name.clone(),
+            up: i.is_up,
+            ipv4: i.ipv4_addrs.len(),
+            ipv6: i.ipv6_addrs.len(),
+        })
+        .collect()
+}
+
+/// Returns the first physical RFC 1918 LAN IPv4 address, or `"127.0.0.1"` on fallback.
+pub fn find_lan_ip() -> Result<String, String> {
+    let ifaces = enumerate_host_interfaces()?;
+    Ok(find_lan_ip_from(&ifaces))
+}
+
+/// Reports whether any up non-loopback interface has a usable IPv4 address outside the TUN range.
+/// Falls back to `true` when interface enumeration fails (sandbox / restricted OS), matching Go.
+pub fn host_has_ipv4() -> bool {
+    match enumerate_host_interfaces() {
+        Ok(ifaces) => host_has_ipv4_from(&ifaces),
+        Err(_) => true,
+    }
+}
+
+/// Collects non-sensitive interface summaries (name, up flag, IPv4/IPv6 counts).
+pub fn host_interfaces_summary() -> Vec<HostInterfaceSummary> {
+    match enumerate_host_interfaces() {
+        Ok(ifaces) => summarize_host_interfaces(&ifaces),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(unix)]
+pub fn enumerate_host_interfaces() -> Result<Vec<HostInterface>, String> {
+    use core::ffi::{c_char, CStr};
+    use core::ptr;
+
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+    const IFF_POINTOPOINT: u32 = 0x10;
+    const AF_INET: u16 = 2;
+    #[cfg(target_vendor = "apple")]
+    const AF_INET6: u16 = 30;
+    #[cfg(not(target_vendor = "apple"))]
+    const AF_INET6: u16 = 10;
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddr {
+        _sa_len: u8,
+        sa_family: u8,
+        _sa_data: [u8; 14],
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddr {
+        sa_family: u16,
+        _sa_data: [u8; 14],
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddrIn {
+        _sin_len: u8,
+        _sin_family: u8,
+        _sin_port: u16,
+        sin_addr: [u8; 4],
+        _sin_zero: [u8; 8],
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddrIn {
+        _sin_family: u16,
+        _sin_port: u16,
+        sin_addr: [u8; 4],
+        _sin_zero: [u8; 8],
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[repr(C)]
+    struct SockAddrIn6 {
+        _sin6_len: u8,
+        _sin6_family: u8,
+        _sin6_port: u16,
+        _sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        _sin6_scope_id: u32,
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[repr(C)]
+    struct SockAddrIn6 {
+        _sin6_family: u16,
+        _sin6_port: u16,
+        _sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        _sin6_scope_id: u32,
+    }
+
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *const c_char,
+        ifa_flags: u32,
+        ifa_addr: *const SockAddr,
+        _ifa_netmask: *const SockAddr,
+    }
+
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    let mut head: *mut IfAddrs = ptr::null_mut();
+    if unsafe { getifaddrs(&mut head) } != 0 {
+        return Err(format!("getifaddrs failed: {}", std::io::Error::last_os_error()));
+    }
+
+    let mut ifaces: Vec<HostInterface> = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        let entry = unsafe { &*cur };
+        if !entry.ifa_name.is_null() {
+            let name = unsafe { CStr::from_ptr(entry.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
+            let flags = entry.ifa_flags;
+            let idx = if let Some(pos) = ifaces.iter().position(|i| i.name == name) {
+                pos
+            } else {
+                ifaces.push(HostInterface {
+                    name,
+                    is_up: (flags & IFF_UP) != 0,
+                    is_loopback: (flags & IFF_LOOPBACK) != 0,
+                    is_point_to_point: (flags & IFF_POINTOPOINT) != 0,
+                    ipv4_addrs: Vec::new(),
+                    ipv6_addrs: Vec::new(),
+                });
+                ifaces.len() - 1
+            };
+            ifaces[idx].is_up |= (flags & IFF_UP) != 0;
+            ifaces[idx].is_loopback |= (flags & IFF_LOOPBACK) != 0;
+            ifaces[idx].is_point_to_point |= (flags & IFF_POINTOPOINT) != 0;
+
+            if !entry.ifa_addr.is_null() {
+                let sa = unsafe { &*entry.ifa_addr };
+                let family = sa.sa_family as u16;
+                if family == AF_INET {
+                    let sin = unsafe { &*(entry.ifa_addr as *const SockAddrIn) };
+                    let ip = Ipv4Addr::from(sin.sin_addr);
+                    if !ifaces[idx].ipv4_addrs.contains(&ip) {
+                        ifaces[idx].ipv4_addrs.push(ip);
+                    }
+                } else if family == AF_INET6 {
+                    let sin6 = unsafe { &*(entry.ifa_addr as *const SockAddrIn6) };
+                    let ip = Ipv6Addr::from(sin6.sin6_addr);
+                    if !ifaces[idx].ipv6_addrs.contains(&ip) {
+                        ifaces[idx].ipv6_addrs.push(ip);
+                    }
+                }
+            }
+        }
+        cur = entry.ifa_next;
+    }
+
+    unsafe {
+        freeifaddrs(head);
+    }
+    Ok(ifaces)
+}
+
+#[cfg(target_os = "windows")]
+pub fn enumerate_host_interfaces() -> Result<Vec<HostInterface>, String> {
+    use core::ffi::c_void;
+    use core::ptr;
+
+    const AF_UNSPEC: u32 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+    const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+    const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x0008;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const IF_TYPE_PPP: u32 = 23;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_OPER_STATUS_UP: u32 = 1;
+
+    #[repr(C)]
+    struct SockAddrWin {
+        sa_family: u16,
+        _sa_data: [u8; 14],
+    }
+
+    #[repr(C)]
+    struct SockAddrInWin {
+        _sin_family: u16,
+        _sin_port: u16,
+        sin_addr: [u8; 4],
+        _sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct SockAddrIn6Win {
+        _sin6_family: u16,
+        _sin6_port: u16,
+        _sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        _sin6_scope_id: u32,
+    }
+
+    #[repr(C)]
+    struct SocketAddress {
+        lp_sockaddr: *const SockAddrWin,
+        i_sockaddr_length: i32,
+    }
+
+    #[repr(C)]
+    struct IpAdapterUnicastAddress {
+        _length: u32,
+        _flags: u32,
+        next: *const IpAdapterUnicastAddress,
+        address: SocketAddress,
+    }
+
+    #[repr(C)]
+    struct IpAdapterAddresses {
+        _length: u32,
+        _if_index: u32,
+        next: *const IpAdapterAddresses,
+        _adapter_name: *const u8,
+        first_unicast_address: *const IpAdapterUnicastAddress,
+        _first_anycast_address: *const c_void,
+        _first_multicast_address: *const c_void,
+        _first_dns_server_address: *const c_void,
+        _dns_suffix: *const u16,
+        _description: *const u16,
+        friendly_name: *const u16,
+        _physical_address: [u8; 8],
+        _physical_address_length: u32,
+        _flags: u32,
+        _mtu: u32,
+        if_type: u32,
+        oper_status: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            adapter_addresses: *mut IpAdapterAddresses,
+            size_pointer: *mut u32,
+        ) -> u32;
+    }
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+    let mut fetched = false;
+    for _ in 0..4 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                flags,
+                ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IpAdapterAddresses,
+                &mut buf_len,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            fetched = true;
+            break;
+        }
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        return Err(format!("GetAdaptersAddresses failed with code {rc}"));
+    }
+    if !fetched || buf_len == 0 {
+        return Err("GetAdaptersAddresses buffer exhausted".to_string());
+    }
+
+    let mut ifaces = Vec::new();
+    let mut cur = buf.as_ptr() as *const IpAdapterAddresses;
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        let name = if adapter.friendly_name.is_null() {
+            String::new()
+        } else {
+            let mut len = 0usize;
+            while unsafe { *adapter.friendly_name.add(len) } != 0 {
+                len += 1;
+            }
+            let wide = unsafe { core::slice::from_raw_parts(adapter.friendly_name, len) };
+            String::from_utf16_lossy(wide)
+        };
+        let mut ipv4_addrs = Vec::new();
+        let mut ipv6_addrs = Vec::new();
+        let mut ucur = adapter.first_unicast_address;
+        while !ucur.is_null() {
+            let ua = unsafe { &*ucur };
+            if !ua.address.lp_sockaddr.is_null() && ua.address.i_sockaddr_length >= 16 {
+                let sa = unsafe { &*ua.address.lp_sockaddr };
+                if sa.sa_family == AF_INET {
+                    let sin = unsafe { &*(ua.address.lp_sockaddr as *const SockAddrInWin) };
+                    let ip = Ipv4Addr::from(sin.sin_addr);
+                    if !ipv4_addrs.contains(&ip) {
+                        ipv4_addrs.push(ip);
+                    }
+                } else if sa.sa_family == AF_INET6 && ua.address.i_sockaddr_length >= 28 {
+                    let sin6 = unsafe { &*(ua.address.lp_sockaddr as *const SockAddrIn6Win) };
+                    let ip = Ipv6Addr::from(sin6.sin6_addr);
+                    if !ipv6_addrs.contains(&ip) {
+                        ipv6_addrs.push(ip);
+                    }
+                }
+            }
+            ucur = ua.next;
+        }
+        ifaces.push(HostInterface {
+            name,
+            is_up: adapter.oper_status == IF_OPER_STATUS_UP,
+            is_loopback: adapter.if_type == IF_TYPE_SOFTWARE_LOOPBACK,
+            is_point_to_point: adapter.if_type == IF_TYPE_PPP,
+            ipv4_addrs,
+            ipv6_addrs,
+        });
+        cur = adapter.next;
+    }
+    Ok(ifaces)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+pub fn enumerate_host_interfaces() -> Result<Vec<HostInterface>, String> {
+    Err("interface enumeration unsupported on this platform".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +851,120 @@ mod tests {
 
         let disabled = "Enabled: No\nServer: 127.0.0.1\nPort: 12334\n";
         assert!(!proxy_points_at(disabled, "127.0.0.1", "12334"));
+    }
+
+    #[test]
+    fn test_find_lan_ip_filters_vpn_down_loopback_and_public() {
+        let ifaces = vec![
+            HostInterface {
+                name: "lo0".into(),
+                is_up: true,
+                is_loopback: true,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(127, 0, 0, 1)],
+                ipv6_addrs: vec![],
+            },
+            HostInterface {
+                name: "utun3".into(),
+                is_up: true,
+                is_loopback: false,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(10, 0, 0, 2)],
+                ipv6_addrs: vec![],
+            },
+            HostInterface {
+                name: "WinTun0".into(),
+                is_up: true,
+                is_loopback: false,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(172, 19, 0, 1)],
+                ipv6_addrs: vec![],
+            },
+            HostInterface {
+                name: "eth0".into(),
+                is_up: false,
+                is_loopback: false,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(192, 168, 1, 10)],
+                ipv6_addrs: vec![],
+            },
+            HostInterface {
+                name: "wan0".into(),
+                is_up: true,
+                is_loopback: false,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(8, 8, 8, 8)],
+                ipv6_addrs: vec![],
+            },
+            HostInterface {
+                name: "en0".into(),
+                is_up: true,
+                is_loopback: false,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(192, 168, 50, 42)],
+                ipv6_addrs: vec![Ipv6Addr::LOCALHOST],
+            },
+        ];
+        assert_eq!(find_lan_ip_from(&ifaces), "192.168.50.42");
+        assert_eq!(find_lan_ip_from(&ifaces[..5]), "127.0.0.1");
+    }
+
+    #[test]
+    fn test_host_has_ipv4_excludes_tun_and_link_local() {
+        let only_tun_and_ll = vec![
+            HostInterface {
+                name: "lo0".into(),
+                is_up: true,
+                is_loopback: true,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(127, 0, 0, 1)],
+                ipv6_addrs: vec![],
+            },
+            HostInterface {
+                name: "utun0".into(),
+                is_up: true,
+                is_loopback: false,
+                is_point_to_point: true,
+                ipv4_addrs: vec![Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(172, 19, 0, 15)],
+                ipv6_addrs: vec![],
+            },
+            HostInterface {
+                name: "en0".into(),
+                is_up: true,
+                is_loopback: false,
+                is_point_to_point: false,
+                ipv4_addrs: vec![Ipv4Addr::new(169, 254, 10, 1)],
+                ipv6_addrs: vec!["2001:db8::1".parse().unwrap()],
+            },
+        ];
+        assert!(!host_has_ipv4_from(&only_tun_and_ll));
+
+        let mut with_usable = only_tun_and_ll;
+        with_usable.push(HostInterface {
+            name: "en1".into(),
+            is_up: true,
+            is_loopback: false,
+            is_point_to_point: false,
+            ipv4_addrs: vec![Ipv4Addr::new(172, 19, 0, 16)], // outside 172.19.0.0/28
+            ipv6_addrs: vec![],
+        });
+        assert!(host_has_ipv4_from(&with_usable));
+
+        let summary = summarize_host_interfaces(&with_usable);
+        assert_eq!(summary.len(), 3);
+        assert!(summary.iter().all(|s| s.name != "lo0"));
+        assert_eq!(summary[1].name, "en0");
+        assert_eq!(summary[1].ipv4, 1);
+        assert_eq!(summary[1].ipv6, 1);
+    }
+
+    #[test]
+    fn test_live_host_interface_probing_smoke() {
+        let ifaces = enumerate_host_interfaces().expect("enumerate_host_interfaces");
+        assert!(!ifaces.is_empty());
+        let lan_ip = find_lan_ip().expect("find_lan_ip");
+        assert!(lan_ip.parse::<Ipv4Addr>().is_ok());
+        let _ = host_has_ipv4();
+        let _ = host_interfaces_summary();
     }
 }

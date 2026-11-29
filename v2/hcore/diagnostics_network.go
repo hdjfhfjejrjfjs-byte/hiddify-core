@@ -1,6 +1,7 @@
 package hcore
 
 import (
+	"github.com/hiddify/hiddify-core/internal/rustbridge"
 	"github.com/sagernet/sing/common/control"
 )
 
@@ -25,7 +26,7 @@ func networkDiagnostics() map[string]any {
 			report["defaultInterface"] = interfaceSummary(defaultInterface)
 		}
 	}
-	if interfaces := systemInterfaces(); interfaces != nil {
+	if interfaces := rustbridge.HostInterfacesSummary(); len(interfaces) > 0 {
 		report["interfaces"] = interfaces
 	}
 	return report

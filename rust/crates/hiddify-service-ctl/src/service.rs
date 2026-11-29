@@ -467,7 +467,7 @@ mod win_scm {
     pub fn install(exe_path: &Path) -> Result<(), String> {
         let mut cmd_w: Vec<u16> = Vec::new();
         cmd_w.push(b'"' as u16);
-        cmd_w.extend(exe_path.as_os_str().encode_utf16());
+        cmd_w.extend(exe_path.as_os_str().encode_wide());
         cmd_w.extend("\" admin_bgservice run\0".encode_utf16());
 
         let name_w = to_w(OS_SERVICE_NAME);

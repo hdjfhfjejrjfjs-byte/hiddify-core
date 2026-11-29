@@ -1,9 +1,7 @@
 package config
 
 import (
-	"net"
-	"net/netip"
-
+	"github.com/hiddify/hiddify-core/internal/rustbridge"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -15,37 +13,11 @@ import (
 // adapted to such a host: IPv6 is preferred, and the well-known resolvers are reached on their own
 // IPv6 addresses. Nothing changes on a host with IPv4.
 
-// the TUN's own IPv4 network, which is no way out
-var tunIPv4Network = netip.MustParsePrefix("172.19.0.0/28")
-
-// hostHasIPv4 reports whether any interface has a usable IPv4 address. When the interfaces cannot
+// hostHasIPv4 reports whether any interface has a usable IPv4 address outside the TUN range
+// (`172.19.0.0/28`), via `hiddify-service-ctl::host_net::host_has_ipv4`. When the interfaces cannot
 // be listed (a sandbox, Android's restrictions) the host is taken to have IPv4: nothing is adapted.
-var hostHasIPv4 = func() bool {
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return true
-	}
-	for _, iface := range interfaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addresses, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, address := range addresses {
-			prefix, err := netip.ParsePrefix(address.String())
-			if err != nil {
-				continue
-			}
-			ip := prefix.Addr().Unmap()
-			if ip.Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !tunIPv4Network.Contains(ip) {
-				return true
-			}
-		}
-	}
-	return false
-}
+// Kept as a var so tests can stub it.
+var hostHasIPv4 = rustbridge.HostHasIPv4
 
 // the IPv6 addresses of the public resolvers whose IPv4 addresses the options may name
 var resolverIPv6 = map[string]string{

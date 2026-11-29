@@ -15,9 +15,11 @@ pub use grpc_client::{
     invoke_admin_bg_unary, is_port_in_use, AdminBgResponse, AdminBgStartRequest,
 };
 pub use host_net::{
-    parse_network_services, prepare_router_host, prepare_router_host_at, proxy_points_at,
-    restore_router_host, restore_router_host_at, restore_system_proxy_darwin, split_host_port,
-    HostLogEntry, RouterHostPrepareResult,
+    enumerate_host_interfaces, find_lan_ip, find_lan_ip_from, host_has_ipv4, host_has_ipv4_from,
+    host_interfaces_summary, parse_network_services, prepare_router_host, prepare_router_host_at,
+    proxy_points_at, restore_router_host, restore_router_host_at, restore_system_proxy_darwin,
+    split_host_port, summarize_host_interfaces, HostInterface, HostInterfaceSummary, HostLogEntry,
+    RouterHostPrepareResult,
 };
 pub use process::{process_alive, raise_priority};
 pub use secret::{

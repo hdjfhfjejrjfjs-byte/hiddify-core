@@ -353,7 +353,7 @@ fn restrict_secret_file(path: &Path, owner: &str) -> Result<(), String> {
         return Err(format!("SetEntriesInAclW failed for {owner}: code {rc}"));
     }
 
-    let mut path_w: Vec<u16> = path.as_os_str().encode_utf16().chain(core::iter::once(0)).collect();
+    let mut path_w: Vec<u16> = path.as_os_str().encode_wide().chain(core::iter::once(0)).collect();
     let set_rc = unsafe {
         SetNamedSecurityInfoW(
             path_w.as_mut_ptr(),

@@ -8,6 +8,7 @@
 
 pub mod clash;
 pub mod duplicates;
+pub mod parse_profile;
 pub mod ray2sing;
 pub mod singbox_norm;
 pub mod stable_tags;
@@ -15,6 +16,7 @@ pub mod xray;
 
 pub use clash::{clash_yaml_to_singbox_json, move_amnezia_wireguard_fields, parse_yaml_config, ClashParseResult};
 pub use duplicates::{free_name, number_duplicates, DuplicateNames};
+pub use parse_profile::{parse_profile, strip_json_comments, ProfileCandidate, ProfileParsePlan};
 pub use ray2sing::ray_to_singbox_json;
 pub use singbox_norm::{
     legacy_wireguard_outbound_to_endpoint, move_legacy_wireguard_outbounds,

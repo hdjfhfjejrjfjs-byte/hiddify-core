@@ -112,7 +112,7 @@ pub fn execute_cmd(executable_path: &str, _background: bool, args: &[&str]) -> R
     let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
     let exe_w: Vec<u16> = executable_path.encode_utf16().chain(core::iter::once(0)).collect();
     let arg_w: Vec<u16> = args.join(" ").encode_utf16().chain(core::iter::once(0)).collect();
-    let cwd_w: Vec<u16> = cwd.as_os_str().encode_utf16().chain(core::iter::once(0)).collect();
+    let cwd_w: Vec<u16> = cwd.as_os_str().encode_wide().chain(core::iter::once(0)).collect();
 
     let rc = unsafe {
         ShellExecuteW(

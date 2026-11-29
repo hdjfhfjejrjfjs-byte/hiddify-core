@@ -27,6 +27,12 @@ New
 
 Fix
 ~~~
+- Migrate host network interface probing (`GetLANIP`, `hostHasIPv4`, and
+  non-sensitive diagnostic interface summaries) into Rust
+  (`hiddify-service-ctl::host_net`), dropping the direct `github.com/wlynxg/anet`
+  dependency, and consolidate profile format detection/dispatch
+  (`v2/config/parser.go`) into a single-FFI-call Rust entrypoint
+  (`hiddify-config-conv::parse_profile`). [hiddify]
 - Migrate cross-platform process priority/EcoQoS anti-throttling and liveness
   probes (`v2/hcore/hprocess`), Linux router-mode sysctl/modprobe preparation
   and restoration (`router_host_linux.go`), macOS leftover system-proxy

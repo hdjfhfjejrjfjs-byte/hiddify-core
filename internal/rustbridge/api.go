@@ -210,6 +210,61 @@ func ProxyItemsFromJSON(tree map[string]any) []ProxyItem {
 	return resp.Items
 }
 
+type ProfileCandidate struct {
+	Parser      string
+	SingboxJSON []byte
+	Error       string
+	Terminal    bool
+}
+
+type ProfileParsePlan struct {
+	Candidates   []ProfileCandidate
+	FatalError   string
+	SingboxError string
+}
+
+func ParseProfile(content []byte, useXrayWhenPossible, fullConfig bool) (*ProfileParsePlan, error) {
+	var resp struct {
+		Candidates []struct {
+			Parser     string `json:"parser"`
+			SingboxB64 string `json:"singbox_b64"`
+			Error      string `json:"error"`
+			Terminal   bool   `json:"terminal"`
+		} `json:"candidates"`
+		FatalError   string `json:"fatal_error"`
+		SingboxError string `json:"singbox_error"`
+	}
+	if err := invokeJSON("parse_profile", map[string]any{
+		"content_b64":            base64.StdEncoding.EncodeToString(content),
+		"use_xray_when_possible": useXrayWhenPossible,
+		"full_config":            fullConfig,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	plan := &ProfileParsePlan{
+		Candidates:   make([]ProfileCandidate, 0, len(resp.Candidates)),
+		FatalError:   resp.FatalError,
+		SingboxError: resp.SingboxError,
+	}
+	for _, c := range resp.Candidates {
+		var decoded []byte
+		if c.SingboxB64 != "" {
+			b, err := base64.StdEncoding.DecodeString(c.SingboxB64)
+			if err != nil {
+				return nil, err
+			}
+			decoded = b
+		}
+		plan.Candidates = append(plan.Candidates, ProfileCandidate{
+			Parser:      c.Parser,
+			SingboxJSON: decoded,
+			Error:       c.Error,
+			Terminal:    c.Terminal,
+		})
+	}
+	return plan, nil
+}
+
 // ============================================================================
 // Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client
 // ============================================================================
@@ -428,6 +483,47 @@ func RestoreSystemProxyDarwin(address string) error {
 	return invokeJSON[struct{}]("restore_system_proxy_darwin", map[string]any{
 		"address": address,
 	}, nil)
+}
+
+type HostInterfaceSummary struct {
+	Name string `json:"name"`
+	Up   bool   `json:"up"`
+	IPv4 int    `json:"ipv4"`
+	IPv6 int    `json:"ipv6"`
+}
+
+func GetLANIP() (string, error) {
+	var resp struct {
+		IP string `json:"ip"`
+	}
+	if err := invokeJSON("get_lan_ip", nil, &resp); err != nil {
+		return "127.0.0.1", err
+	}
+	if resp.IP == "" {
+		return "127.0.0.1", nil
+	}
+	return resp.IP, nil
+}
+
+func HostHasIPv4() bool {
+	var resp struct {
+		HasIPv4 bool `json:"has_ipv4"`
+	}
+	if err := invokeJSON("host_has_ipv4", nil, &resp); err != nil {
+		// Match original fallback: when interfaces cannot be listed, assume IPv4 is present.
+		return true
+	}
+	return resp.HasIPv4
+}
+
+func HostInterfacesSummary() []HostInterfaceSummary {
+	var resp struct {
+		Interfaces []HostInterfaceSummary `json:"interfaces"`
+	}
+	if err := invokeJSON("host_interfaces_summary", nil, &resp); err != nil {
+		return nil
+	}
+	return resp.Interfaces
 }
 
 // ============================================================================

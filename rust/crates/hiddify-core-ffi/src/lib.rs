@@ -182,6 +182,47 @@ pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
             ok_json(json!({ "items": items }))
         }
 
+        "parse_profile" => {
+            #[derive(Deserialize)]
+            struct Req {
+                content_b64: String,
+                #[serde(default)]
+                use_xray_when_possible: bool,
+                #[serde(default)]
+                full_config: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let content = match B64_STD.decode(&parsed.content_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode content_b64: {e}")),
+            };
+            let plan = hiddify_config_conv::parse_profile(
+                &content,
+                parsed.use_xray_when_possible,
+                parsed.full_config,
+            );
+            let candidates: Vec<Value> = plan
+                .candidates
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "parser": c.parser,
+                        "singbox_b64": c.singbox_json.map(|s| B64_STD.encode(s.as_bytes())).unwrap_or_default(),
+                        "error": c.error.unwrap_or_default(),
+                        "terminal": c.terminal,
+                    })
+                })
+                .collect();
+            ok_json(json!({
+                "candidates": candidates,
+                "fatal_error": plan.fatal_error.unwrap_or_default(),
+                "singbox_error": plan.singbox_error.unwrap_or_default(),
+            }))
+        }
+
         // --------------------------------------------------------------------
         // Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client
         // --------------------------------------------------------------------
@@ -465,6 +506,18 @@ pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
                 Ok(()) => ok_json(json!({})),
                 Err(e) => err_json(e),
             }
+        }
+
+        "get_lan_ip" => match hiddify_service_ctl::find_lan_ip() {
+            Ok(ip) => ok_json(json!({ "ip": ip })),
+            Err(e) => err_json(e),
+        },
+
+        "host_has_ipv4" => ok_json(json!({ "has_ipv4": hiddify_service_ctl::host_has_ipv4() })),
+
+        "host_interfaces_summary" => {
+            let interfaces = hiddify_service_ctl::host_interfaces_summary();
+            ok_json(json!({ "interfaces": interfaces }))
         }
 
         // --------------------------------------------------------------------

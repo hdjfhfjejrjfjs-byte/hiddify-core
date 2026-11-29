@@ -1,9 +1,8 @@
 package config
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -13,7 +12,6 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/batch"
-	SJ "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
 
@@ -60,72 +58,57 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 		configOpt = DefaultHiddifyOptions()
 	}
 
-	// The content is JSON, YAML or text. JSON and YAML are read as sing-box / hiddify-core first, then as Clash,
-	// then as Xray; text is share links.
-	var structured any
-	isStructured := json.NewDecoder(SJ.NewCommentFilter(bytes.NewReader(content))).Decode(&structured) == nil
-	if !isStructured {
-		if yamlValue, ok := rustbridge.ParseYAMLConfig(content); ok {
-			structured, isStructured = yamlValue, true
-		}
-	}
-	if !isStructured {
-		return parseShareLinks(ctx, content, configOpt)
-	}
-
-	options, singboxErr := parseSingboxContent(ctx, structured, configOpt, fullConfig)
-	if singboxErr == nil {
-		return options, nil
-	}
-	if options, isClash, err := parseClashContent(ctx, content, configOpt); isClash {
-		return options, err
-	}
-	if singboxJSON, ok, err := rustbridge.XrayJSONToSingboxJSON(structured, configOpt.UseXrayCoreWhenPossible); ok {
-		fmt.Printf("Convert using xray json\n")
-		if err != nil {
-			return nil, fmt.Errorf("[XrayJsonParser] %w", err)
-		}
-		return patchConfigStr(ctx, singboxJSON, "XrayJsonParser", configOpt)
-	}
-	if options, err := parseShareLinks(ctx, content, configOpt); err == nil {
-		return options, nil
-	}
-	return nil, singboxErr
-}
-
-func parseShareLinks(ctx context.Context, content []byte, configOpt *HiddifyOptions) (*option.Options, error) {
-	singboxJSON, err := rustbridge.RayToSingboxJSON(string(content), configOpt.UseXrayCoreWhenPossible)
-	if err != nil {
-		return nil, fmt.Errorf("unable to determine config format")
-	}
-	return patchConfigStr(ctx, singboxJSON, "V2rayParser", configOpt)
-}
-
-// parseSingboxContent reads a decoded sing-box / hiddify-core config via hiddify-config-conv (Rust):
-// a config, one outbound or a list of them, with legacy WireGuard migration, AWG normalization,
-// and duplicate tag numbering.
-func parseSingboxContent(ctx context.Context, structured any, configOpt *HiddifyOptions, fullConfig bool) (*option.Options, error) {
-	fmt.Printf("Convert using singbox\n")
-	enableFull := fullConfig || (configOpt != nil && configOpt.EnableFullConfig)
-	newContent, err := rustbridge.NormalizeSingboxJSON(structured, enableFull)
+	// Single-pass format detection & conversion in Rust (`hiddify-config-conv::parse_profile`):
+	// strips JSON comments, parses JSON/YAML, detects Sing-box / Clash / Xray / share links,
+	// and returns ordered sing-box JSON candidates for Go's `option.Options` & `libbox` validation.
+	enableFull := fullConfig || configOpt.EnableFullConfig
+	plan, err := rustbridge.ParseProfile(content, configOpt.UseXrayCoreWhenPossible, enableFull)
 	if err != nil {
 		return nil, err
 	}
-	return patchConfigStr(ctx, newContent, "SingboxParser", configOpt)
-}
+	if plan.FatalError != "" {
+		return nil, errors.New(plan.FatalError)
+	}
 
-// parseClashContent reads a Clash config via hiddify-config-conv (Rust); isClash is false when content has no Clash proxies.
-func parseClashContent(ctx context.Context, content []byte, configOpt *HiddifyOptions) (options *option.Options, isClash bool, err error) {
-	output, isClash, err := rustbridge.ClashYAMLToSingboxJSON(content)
-	if !isClash {
-		return nil, false, nil
+	var singboxErr error
+	if plan.SingboxError != "" {
+		singboxErr = errors.New(plan.SingboxError)
 	}
-	fmt.Printf("Convert using clash\n")
-	if err != nil {
-		return nil, true, err
+
+	for _, cand := range plan.Candidates {
+		switch cand.Parser {
+		case "SingboxParser":
+			fmt.Printf("Convert using singbox\n")
+		case "ClashParser":
+			fmt.Printf("Convert using clash\n")
+		case "XrayJsonParser":
+			fmt.Printf("Convert using xray json\n")
+		}
+		if cand.Error != "" {
+			if cand.Terminal {
+				return nil, errors.New(cand.Error)
+			}
+			if cand.Parser == "SingboxParser" && singboxErr == nil {
+				singboxErr = errors.New(cand.Error)
+			}
+			continue
+		}
+		options, parseErr := patchConfigStr(ctx, cand.SingboxJSON, cand.Parser, configOpt)
+		if parseErr == nil {
+			return options, nil
+		}
+		if cand.Terminal {
+			return nil, parseErr
+		}
+		if cand.Parser == "SingboxParser" && singboxErr == nil {
+			singboxErr = parseErr
+		}
 	}
-	options, err = patchConfigStr(ctx, output, "ClashParser", configOpt)
-	return options, true, err
+
+	if singboxErr != nil {
+		return nil, singboxErr
+	}
+	return nil, errors.New("unable to determine config format")
 }
 
 func patchConfigStr(ctx context.Context, content []byte, name string, configOpt *HiddifyOptions) (*option.Options, error) {
