@@ -11,12 +11,17 @@ import (
 )
 
 func TestHostNetRustBridgeEquivalence(t *testing.T) {
-	// Invalid address must fail with split host/port error matching net.SplitHostPort.
+	// Invalid address must fail with split host/port error matching net.SplitHostPort / M.ParseSocksaddr.
 	if err := rustbridge.RestoreSystemProxyDarwin("127.0.0.1"); err == nil {
 		t.Fatalf("expected error for address without port")
 	}
 	if err := rustbridge.RestoreSystemProxyDarwin("::1:12334"); err == nil {
 		t.Fatalf("expected error for unbracketed IPv6 address")
+	}
+	for _, bad := range []string{"127.0.0.1", "127.0.0.1:0", ":12334", "::1:12334", ""} {
+		if err := rustbridge.RestoreSystemProxy(bad); err == nil {
+			t.Fatalf("RestoreSystemProxy(%q) expected error", bad)
+		}
 	}
 	// Router host calls are safe no-ops on non-Linux hosts.
 	_, saved := rustbridge.PrepareRouterHost()

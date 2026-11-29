@@ -541,8 +541,13 @@ name = "hiddify-service-ctl"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chrono",
+ "pkcs1",
+ "rand_core",
+ "rsa",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

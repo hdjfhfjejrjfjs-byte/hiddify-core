@@ -209,7 +209,7 @@ fn main() {
         }
     }
     if args.len() == 3 && args[1] == "restore-system-proxy" {
-        if let Err(e) = hiddify_service_ctl::restore_system_proxy_darwin(&args[2]) {
+        if let Err(e) = hiddify_service_ctl::restore_system_proxy(&args[2]) {
             eprintln!("restore-system-proxy error: {e}");
             process::exit(1);
         }

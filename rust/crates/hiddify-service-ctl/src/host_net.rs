@@ -310,6 +310,393 @@ pub fn restore_system_proxy_darwin(address: &str) -> Result<(), String> {
 }
 
 // ============================================================================
+// Unified cross-platform leftover system-proxy restoration
+// (`system_proxy_restore_darwin.go` + `system_proxy_restore_settings.go`
+//  + `system_proxy_restore_other.go`)
+// ============================================================================
+
+/// Validates a `host:port` system-proxy address (matching `M.ParseSocksaddr(addr).IsValid()`
+/// and `net.SplitHostPort`), returning `(host, port)`.
+pub fn validate_proxy_address(address: &str) -> Result<(String, u16), String> {
+    let (host, port_str) = split_host_port(address)?;
+    if host.is_empty() {
+        return Err("invalid address".to_string());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "invalid address".to_string())?;
+    if port == 0 {
+        return Err("invalid address".to_string());
+    }
+    Ok((host, port))
+}
+
+/// Parses `Uid:` (first real UID) and `PPid:` from Linux `/proc/<pid>/status`.
+pub fn parse_proc_status_uid_ppid(content: &str) -> (String, u32) {
+    let mut uid = String::new();
+    let mut ppid = 0u32;
+    for line in content.lines() {
+        if let Some(val) = line.strip_prefix("Uid:") {
+            if let Some(first) = val.split_whitespace().next() {
+                uid = first.to_string();
+            }
+        } else if let Some(val) = line.strip_prefix("PPid:") {
+            if let Ok(parsed) = val.trim().parse::<u32>() {
+                ppid = parsed;
+            }
+        }
+    }
+    (uid, ppid)
+}
+
+/// Parses `DBUS_SESSION_BUS_ADDRESS` from NUL-delimited `/proc/<pid>/environ`.
+pub fn parse_proc_environ_dbus(content: &[u8]) -> Option<String> {
+    for entry in content.split(|&b| b == 0) {
+        let Ok(var) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some(bus) = var.strip_prefix("DBUS_SESSION_BUS_ADDRESS=") {
+            if !bus.is_empty() && !bus.contains('\'') && !bus.contains('\n') {
+                return Some(bus.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Looks up `(username, uid)` from `/etc/passwd` content by username or numeric UID.
+pub fn parse_passwd_entry(passwd: &str, by_name: Option<&str>, by_uid: Option<&str>) -> Option<(String, String)> {
+    for line in passwd.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue };
+        let Some(_pw) = fields.next() else { continue };
+        let Some(uid) = fields.next() else { continue };
+        if let Some(target_name) = by_name {
+            if name == target_name {
+                return Some((name.to_string(), uid.to_string()));
+            }
+        }
+        if let Some(target_uid) = by_uid {
+            if uid == target_uid {
+                return Some((name.to_string(), uid.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Builds the ordered command list for disabling GNOME/KDE system proxies on Linux,
+/// matching `sing-box/common/settings/proxy_linux.go:Disable`.
+pub fn build_linux_proxy_disable_plan(
+    has_gsettings: bool,
+    kwriteconfig_cmd: Option<&str>,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut cmds = Vec::new();
+    if has_gsettings {
+        cmds.push((
+            "gsettings".to_string(),
+            vec![
+                "set".to_string(),
+                "org.gnome.system.proxy".to_string(),
+                "mode".to_string(),
+                "none".to_string(),
+            ],
+        ));
+    }
+    if let Some(kcmd) = kwriteconfig_cmd {
+        cmds.push((
+            kcmd.to_string(),
+            vec![
+                "--file".to_string(),
+                "kioslaverc".to_string(),
+                "--group".to_string(),
+                "Proxy Settings".to_string(),
+                "--key".to_string(),
+                "ProxyType".to_string(),
+                "0".to_string(),
+            ],
+        ));
+        cmds.push((
+            "dbus-send".to_string(),
+            vec![
+                "--type=signal".to_string(),
+                "/KIO/Scheduler".to_string(),
+                "org.kde.KIO.Scheduler.reparseSlaveConfiguration".to_string(),
+                "string:''".to_string(),
+            ],
+        ));
+    }
+    if cmds.is_empty() {
+        return Err("unsupported desktop environment".to_string());
+    }
+    Ok(cmds)
+}
+
+#[cfg(target_os = "windows")]
+fn restore_system_proxy_windows() -> Result<(), String> {
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::ptr::null_mut;
+
+    type HModule = *mut c_void;
+    type FarProc = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const INTERNET_OPTION_PER_CONNECTION_OPTION: Dword = 75;
+    const INTERNET_OPTION_SETTINGS_CHANGED: Dword = 39;
+    const INTERNET_OPTION_REFRESH: Dword = 37;
+    const INTERNET_OPTION_PROXY_SETTINGS_CHANGED: Dword = 95;
+    const INTERNET_PER_CONN_FLAGS: Dword = 1;
+    const PROXY_TYPE_DIRECT: u64 = 1;
+    const PROXY_TYPE_AUTO_DETECT: u64 = 8;
+
+    #[repr(C)]
+    struct InternetPerConnOption {
+        dw_option: u32,
+        value: u64,
+    }
+
+    #[repr(C)]
+    struct InternetPerConnOptionList {
+        dw_size: u32,
+        psz_connection: *mut u16,
+        dw_option_count: u32,
+        dw_option_error: u32,
+        p_options: *mut InternetPerConnOption,
+    }
+
+    type InternetSetOptionWFn = unsafe extern "system" fn(
+        *mut c_void,
+        Dword,
+        *mut c_void,
+        Dword,
+    ) -> Bool;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> HModule;
+        fn GetProcAddress(module: HModule, proc_name: *const u8) -> FarProc;
+        fn GetLastError() -> Dword;
+    }
+
+    unsafe {
+        let wininet = LoadLibraryA(b"wininet.dll\0".as_ptr());
+        if wininet.is_null() {
+            return Err(format!("LoadLibraryA(wininet.dll) failed: {}", GetLastError()));
+        }
+        let sym = GetProcAddress(wininet, b"InternetSetOptionW\0".as_ptr());
+        if sym.is_null() {
+            return Err(format!("GetProcAddress(InternetSetOptionW) failed: {}", GetLastError()));
+        }
+        let set_opt: InternetSetOptionWFn = core::mem::transmute(sym);
+
+        let mut opt = InternetPerConnOption {
+            dw_option: INTERNET_PER_CONN_FLAGS,
+            value: PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT,
+        };
+        let mut list = InternetPerConnOptionList {
+            dw_size: size_of::<InternetPerConnOptionList>() as u32,
+            psz_connection: null_mut(),
+            dw_option_count: 1,
+            dw_option_error: 0,
+            p_options: &mut opt as *mut InternetPerConnOption,
+        };
+
+        if set_opt(
+            null_mut(),
+            INTERNET_OPTION_PER_CONNECTION_OPTION,
+            &mut list as *mut InternetPerConnOptionList as *mut c_void,
+            list.dw_size,
+        ) != 1
+        {
+            return Err(format!("InternetSetOption(PerConnectionOption): {}", GetLastError()));
+        }
+        if set_opt(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0) != 1 {
+            return Err(format!("InternetSetOption(SettingsChanged): {}", GetLastError()));
+        }
+        if set_opt(null_mut(), INTERNET_OPTION_PROXY_SETTINGS_CHANGED, null_mut(), 0) != 1 {
+            return Err(format!("InternetSetOption(ProxySettingsChanged): {}", GetLastError()));
+        }
+        if set_opt(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0) != 1 {
+            return Err(format!("InternetSetOption(Refresh): {}", GetLastError()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_system_proxy_linux() -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+
+    extern "C" {
+        fn getuid() -> u32;
+        fn getppid() -> i32;
+    }
+
+    fn look_path(bin: &str) -> bool {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin);
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if meta.is_file() {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn invoking_user() -> Option<(String, String)> {
+        let passwd = fs::read_to_string("/etc/passwd").ok()?;
+        if let Ok(name) = std::env::var("SUDO_USER") {
+            if !name.is_empty() && name != "root" {
+                if let Some(u) = parse_passwd_entry(&passwd, Some(&name), None) {
+                    return Some(u);
+                }
+            }
+        }
+        if let Ok(uid) = std::env::var("PKEXEC_UID") {
+            if !uid.is_empty() && uid != "0" {
+                if let Some(u) = parse_passwd_entry(&passwd, None, Some(&uid)) {
+                    return Some(u);
+                }
+            }
+        }
+        None
+    }
+
+    fn user_session_bus(uid_str: &str) -> String {
+        let mut pid = unsafe { getppid() };
+        for _ in 0..32 {
+            if pid <= 1 {
+                break;
+            }
+            let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+                break;
+            };
+            let (owner, parent) = parse_proc_status_uid_ppid(&status);
+            if owner == uid_str {
+                if let Ok(env_raw) = fs::read(format!("/proc/{pid}/environ")) {
+                    if let Some(bus) = parse_proc_environ_dbus(&env_raw) {
+                        return bus;
+                    }
+                }
+            }
+            pid = parent as i32;
+        }
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                if !s.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(status) = fs::read_to_string(format!("/proc/{s}/status")) {
+                    let (owner, _) = parse_proc_status_uid_ppid(&status);
+                    if owner == uid_str {
+                        if let Ok(env_raw) = fs::read(format!("/proc/{s}/environ")) {
+                            if let Some(bus) = parse_proc_environ_dbus(&env_raw) {
+                                return bus;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let sock_path = format!("/run/user/{uid_str}/bus");
+        if UnixStream::connect(&sock_path).is_ok() {
+            return format!("unix:path={sock_path}");
+        }
+        String::new()
+    }
+
+    fn shell_quote(arg: &str) -> String {
+        if arg.contains(' ') && !arg.starts_with('\'') && !arg.starts_with('"') {
+            format!("'{}'", arg.replace('\'', "'\\''"))
+        } else {
+            arg.to_string()
+        }
+    }
+
+    let has_gsettings = look_path("gsettings");
+    let kwriteconfig_cmd = ["kwriteconfig5", "kwriteconfig6"]
+        .into_iter()
+        .find(|cmd| look_path(cmd));
+    let plan = build_linux_proxy_disable_plan(has_gsettings, kwriteconfig_cmd)?;
+
+    let is_root = unsafe { getuid() == 0 };
+    let desktop_user = if is_root { invoking_user() } else { None };
+
+    for (cmd, args) in plan {
+        let status = if !is_root {
+            Command::new(&cmd)
+                .args(&args)
+                .status()
+                .map_err(|e| format!("{cmd}: {e}"))?
+        } else if let Some((ref username, ref uid_str)) = desktop_user {
+            let quoted_args: Vec<String> = args.iter().map(|a| shell_quote(a)).collect();
+            let mut full_cmd = format!("{cmd} {}", quoted_args.join(" "));
+            let bus = user_session_bus(uid_str);
+            if !bus.is_empty() {
+                full_cmd = format!(
+                    "env DBUS_SESSION_BUS_ADDRESS='{bus}' XDG_RUNTIME_DIR=/run/user/{uid_str} {full_cmd}"
+                );
+            }
+            Command::new("su")
+                .args(["-", username, "-c", &full_cmd])
+                .status()
+                .map_err(|e| format!("su - {username} -c {cmd}: {e}"))?
+        } else {
+            return Err("set system proxy: unable to set as root".to_string());
+        };
+        if !status.success() {
+            return Err(format!("{cmd} failed with {status}"));
+        }
+    }
+    Ok(())
+}
+
+/// Cross-platform leftover system-proxy restoration:
+/// - macOS: disables `networksetup` proxies still pointing at `address`
+/// - Windows: clears WinINet per-connection proxy flags
+/// - Linux (desktop): disables GNOME (`gsettings`) and/or KDE (`kwriteconfig5`/`6`) proxies
+/// - Mobile/other: safe no-op
+pub fn restore_system_proxy(address: &str) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        let _ = validate_proxy_address(address)?;
+        #[cfg(target_os = "macos")]
+        {
+            restore_system_proxy_darwin(address)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            restore_system_proxy_windows()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            restore_system_proxy_linux()
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = address;
+        Ok(())
+    }
+}
+
+// ============================================================================
 // Cross-platform host network interface probing
 // (`v2/hcore/commands.go:GetLANIP`, `v2/config/ipv6_only.go:hostHasIPv4`,
 //  and non-sensitive interface summary for `diagnostics_network.go`)
@@ -1024,5 +1411,49 @@ destination: default
         assert!(lan_ip.parse::<Ipv4Addr>().is_ok());
         let _ = host_has_ipv4();
         let _ = host_interfaces_summary();
+    }
+
+    #[test]
+    fn test_validate_proxy_address_and_linux_proxy_helpers() {
+        assert_eq!(
+            validate_proxy_address("127.0.0.1:12334").unwrap(),
+            ("127.0.0.1".to_string(), 12334)
+        );
+        assert_eq!(
+            validate_proxy_address("[::1]:12334").unwrap(),
+            ("::1".to_string(), 12334)
+        );
+        assert!(validate_proxy_address("127.0.0.1").is_err());
+        assert!(validate_proxy_address("127.0.0.1:0").is_err());
+        assert!(validate_proxy_address(":12334").is_err());
+        assert!(validate_proxy_address("::1:12334").is_err());
+
+        let (uid, ppid) = parse_proc_status_uid_ppid("Name:\tbash\nPPid:\t42\nUid:\t1000\t1000\t1000\t1000\n");
+        assert_eq!(uid, "1000");
+        assert_eq!(ppid, 42);
+
+        let env_bytes = b"HOME=/home/u\0DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\0PATH=/bin\0";
+        assert_eq!(
+            parse_proc_environ_dbus(env_bytes).as_deref(),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(parse_proc_environ_dbus(b"DBUS_SESSION_BUS_ADDRESS=bad'quote\0"), None);
+
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n";
+        assert_eq!(
+            parse_passwd_entry(passwd, Some("alice"), None),
+            Some(("alice".to_string(), "1000".to_string()))
+        );
+        assert_eq!(
+            parse_passwd_entry(passwd, None, Some("1000")),
+            Some(("alice".to_string(), "1000".to_string()))
+        );
+
+        assert!(build_linux_proxy_disable_plan(false, None).is_err());
+        let both = build_linux_proxy_disable_plan(true, Some("kwriteconfig6")).unwrap();
+        assert_eq!(both.len(), 3);
+        assert_eq!(both[0].0, "gsettings");
+        assert_eq!(both[1].0, "kwriteconfig6");
+        assert_eq!(both[2].0, "dbus-send");
     }
 }

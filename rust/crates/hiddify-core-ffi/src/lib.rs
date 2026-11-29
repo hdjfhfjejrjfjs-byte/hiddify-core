@@ -508,6 +508,181 @@ pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
             }
         }
 
+        "restore_system_proxy" => {
+            #[derive(Deserialize)]
+            struct Req {
+                address: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::restore_system_proxy(&parsed.address) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "cert_generate_pair" => match hiddify_service_ctl::generate_certificate_pair() {
+            Ok(pair) => ok_json(json!({
+                "certificate_b64": B64_STD.encode(&pair.certificate),
+                "private_key_b64": B64_STD.encode(&pair.private_key),
+            })),
+            Err(e) => err_json(e),
+        },
+
+        "cert_has_loopback_san" => {
+            #[derive(Deserialize)]
+            struct Req {
+                cert_b64: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let cert_pem = match B64_STD.decode(&parsed.cert_b64) {
+                Ok(b) => b,
+                Err(_) => return ok_json(json!({ "ok_san": false })),
+            };
+            ok_json(json!({
+                "ok_san": hiddify_service_ctl::certificate_has_loopback_san(&cert_pem),
+            }))
+        }
+
+        "cert_generate_file" => {
+            #[derive(Deserialize)]
+            struct Req {
+                #[serde(default)]
+                base_dir: String,
+                cert_path: String,
+                key_path: String,
+                #[serde(default)]
+                skip_if_exist: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let base = if parsed.base_dir.is_empty() {
+                None
+            } else {
+                Some(Path::new(&parsed.base_dir))
+            };
+            match hiddify_service_ctl::generate_certificate_file(
+                base,
+                Path::new(&parsed.cert_path),
+                Path::new(&parsed.key_path),
+                parsed.skip_if_exist,
+            ) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "kv_get" => {
+            #[derive(Deserialize)]
+            struct Req {
+                base_dir: String,
+                table: String,
+                id: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::kv_get(
+                Path::new(&parsed.base_dir),
+                &parsed.table,
+                &parsed.id,
+            ) {
+                Ok(raw) => ok_json(json!({ "data_b64": B64_STD.encode(&raw) })),
+                Err(e) => err_json(e.to_wire_string()),
+            }
+        }
+
+        "kv_all" => {
+            #[derive(Deserialize)]
+            struct Req {
+                base_dir: String,
+                table: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::kv_all(Path::new(&parsed.base_dir), &parsed.table) {
+                Ok(entries) => {
+                    let items: Vec<Value> = entries
+                        .into_iter()
+                        .map(|(name, raw)| {
+                            json!({
+                                "name": name,
+                                "data_b64": B64_STD.encode(&raw),
+                            })
+                        })
+                        .collect();
+                    ok_json(json!({ "items": items }))
+                }
+                Err(e) => err_json(e.to_wire_string()),
+            }
+        }
+
+        "kv_put_batch" => {
+            #[derive(Deserialize)]
+            struct EntryReq {
+                id: String,
+                data_b64: String,
+            }
+            #[derive(Deserialize)]
+            struct Req {
+                base_dir: String,
+                table: String,
+                #[serde(default)]
+                entries: Vec<EntryReq>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let mut decoded = Vec::with_capacity(parsed.entries.len());
+            for item in parsed.entries {
+                match B64_STD.decode(&item.data_b64) {
+                    Ok(raw) => decoded.push((item.id, raw)),
+                    Err(e) => return err_json(format!("decode entry {}: {e}", item.id)),
+                }
+            }
+            match hiddify_service_ctl::kv_put_batch(
+                Path::new(&parsed.base_dir),
+                &parsed.table,
+                &decoded,
+            ) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e.to_wire_string()),
+            }
+        }
+
+        "kv_delete_batch" => {
+            #[derive(Deserialize)]
+            struct Req {
+                base_dir: String,
+                table: String,
+                #[serde(default)]
+                ids: Vec<String>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::kv_delete_batch(
+                Path::new(&parsed.base_dir),
+                &parsed.table,
+                &parsed.ids,
+            ) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e.to_wire_string()),
+            }
+        }
+
         "get_lan_ip" => match hiddify_service_ctl::find_lan_ip() {
             Ok(ip) => ok_json(json!({ "ip": ip })),
             Err(e) => err_json(e),

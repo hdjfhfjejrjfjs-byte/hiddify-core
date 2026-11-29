@@ -27,6 +27,11 @@ New
 
 Fix
 ~~~
+- Migrate local mTLS self-signed certificate generation/loopback SAN checks
+  (`v2/hutils/cert.go`), unified cross-platform leftover system-proxy
+  restoration (`v2/hcore/system_proxy_restore.go`), and atomic per-key JSON
+  KV storage (`v2/db/hiddify_db.go`) to Rust (`hiddify-service-ctl`), with
+  decoupled equivalence tests under `tests/`. [hiddify]
 - Consolidate remaining `adminbgservice` host/resource helpers
   (`controlDataDir`, macOS `routedVPNInterface`, and `writeResources`) into
   Rust (`hiddify-service-ctl`), and decouple Rust-bridge equivalence tests into

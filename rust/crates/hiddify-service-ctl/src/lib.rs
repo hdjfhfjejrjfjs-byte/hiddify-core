@@ -1,13 +1,19 @@
 //! Cross-platform privileged service management, credential DACL/chown, elevation,
 //! and synchronous `h2c` gRPC control client (`hiddify-service-ctl`).
 
+pub mod cert;
 pub mod elevate;
 pub mod grpc_client;
 pub mod host_net;
+pub mod kv_store;
 pub mod process;
 pub mod secret;
 pub mod service;
 
+pub use cert::{
+    certificate_has_loopback_san, generate_certificate_file, generate_certificate_pair,
+    CertificatePair,
+};
 pub use elevate::{execute_cmd, is_admin, tun_allowed};
 pub use grpc_client::{
     activate_admin_bg_service, connect_from_file, deactivate_admin_bg_service,
@@ -15,13 +21,15 @@ pub use grpc_client::{
     invoke_admin_bg_unary, is_port_in_use, AdminBgResponse, AdminBgStartRequest,
 };
 pub use host_net::{
-    enumerate_host_interfaces, find_lan_ip, find_lan_ip_from, host_has_ipv4, host_has_ipv4_from,
-    host_interfaces_summary, parse_network_services, parse_routed_vpn_interface,
-    prepare_router_host, prepare_router_host_at, proxy_points_at, restore_router_host,
-    restore_router_host_at, restore_system_proxy_darwin, routed_vpn_interface, split_host_port,
-    summarize_host_interfaces, HostInterface, HostInterfaceSummary, HostLogEntry,
-    RouterHostPrepareResult,
+    build_linux_proxy_disable_plan, enumerate_host_interfaces, find_lan_ip, find_lan_ip_from,
+    host_has_ipv4, host_has_ipv4_from, host_interfaces_summary, parse_network_services,
+    parse_passwd_entry, parse_proc_environ_dbus, parse_proc_status_uid_ppid,
+    parse_routed_vpn_interface, prepare_router_host, prepare_router_host_at, proxy_points_at,
+    restore_router_host, restore_router_host_at, restore_system_proxy, restore_system_proxy_darwin,
+    routed_vpn_interface, split_host_port, summarize_host_interfaces, validate_proxy_address,
+    HostInterface, HostInterfaceSummary, HostLogEntry, RouterHostPrepareResult,
 };
+pub use kv_store::{key_file_name, kv_all, kv_delete_batch, kv_get, kv_put_batch, KvError};
 pub use process::{process_alive, raise_priority};
 pub use secret::{
     build_stamp_path, control_data_dir, control_secret_path, ensure_control_secret, install_owner,

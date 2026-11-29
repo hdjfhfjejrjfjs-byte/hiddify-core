@@ -485,6 +485,126 @@ func RestoreSystemProxyDarwin(address string) error {
 	}, nil)
 }
 
+func RestoreSystemProxy(address string) error {
+	return invokeJSON[struct{}]("restore_system_proxy", map[string]any{
+		"address": address,
+	}, nil)
+}
+
+func GenerateCertificatePair() (certPEM []byte, keyPEM []byte, err error) {
+	var resp struct {
+		CertificateB64 string `json:"certificate_b64"`
+		PrivateKeyB64  string `json:"private_key_b64"`
+	}
+	if err := invokeJSON("cert_generate_pair", nil, &resp); err != nil {
+		return nil, nil, err
+	}
+	certPEM, err = base64.StdEncoding.DecodeString(resp.CertificateB64)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyPEM, err = base64.StdEncoding.DecodeString(resp.PrivateKeyB64)
+	if err != nil {
+		return nil, nil, err
+	}
+	return certPEM, keyPEM, nil
+}
+
+func CertificateHasLoopbackSAN(certPEM []byte) bool {
+	var resp struct {
+		OkSAN bool `json:"ok_san"`
+	}
+	if err := invokeJSON("cert_has_loopback_san", map[string]any{
+		"cert_b64": base64.StdEncoding.EncodeToString(certPEM),
+	}, &resp); err != nil {
+		return false
+	}
+	return resp.OkSAN
+}
+
+func GenerateCertificateFile(baseDir, certPath, keyPath string, skipIfExist bool) error {
+	return invokeJSON[struct{}]("cert_generate_file", map[string]any{
+		"base_dir":      baseDir,
+		"cert_path":     certPath,
+		"key_path":      keyPath,
+		"skip_if_exist": skipIfExist,
+	}, nil)
+}
+
+type KVEntry struct {
+	Name string
+	Data []byte
+}
+
+func KVGet(baseDir, table, id string) ([]byte, error) {
+	var resp struct {
+		DataB64 string `json:"data_b64"`
+	}
+	if err := invokeJSON("kv_get", map[string]any{
+		"base_dir": baseDir,
+		"table":    table,
+		"id":       id,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(resp.DataB64)
+}
+
+func KVAll(baseDir, table string) ([]KVEntry, error) {
+	var resp struct {
+		Items []struct {
+			Name    string `json:"name"`
+			DataB64 string `json:"data_b64"`
+		} `json:"items"`
+	}
+	if err := invokeJSON("kv_all", map[string]any{
+		"base_dir": baseDir,
+		"table":    table,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]KVEntry, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		raw, err := base64.StdEncoding.DecodeString(it.DataB64)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, KVEntry{Name: it.Name, Data: raw})
+	}
+	return out, nil
+}
+
+type KVPutItem struct {
+	ID   string
+	Data []byte
+}
+
+func KVPutBatch(baseDir, table string, entries []KVPutItem) error {
+	wire := make([]map[string]any, 0, len(entries))
+	for _, it := range entries {
+		wire = append(wire, map[string]any{
+			"id":       it.ID,
+			"data_b64": base64.StdEncoding.EncodeToString(it.Data),
+		})
+	}
+	return invokeJSON[struct{}]("kv_put_batch", map[string]any{
+		"base_dir": baseDir,
+		"table":    table,
+		"entries":  wire,
+	}, nil)
+}
+
+func KVDeleteBatch(baseDir, table string, ids []string) error {
+	if ids == nil {
+		ids = []string{}
+	}
+	return invokeJSON[struct{}]("kv_delete_batch", map[string]any{
+		"base_dir": baseDir,
+		"table":    table,
+		"ids":      ids,
+	}, nil)
+}
+
 type HostInterfaceSummary struct {
 	Name string `json:"name"`
 	Up   bool   `json:"up"`
