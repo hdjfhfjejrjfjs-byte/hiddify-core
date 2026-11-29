@@ -109,6 +109,61 @@ fn strip_macho_unwind(path: &Path) -> Result<usize, String> {
     Ok(patched)
 }
 
+fn run_warp_cli() -> Result<String, String> {
+    let (_identity, _log, wg) = hiddify_warp::generate_warp_info("", "", "")?;
+    hiddify_warp::wireguard_to_singbox_endpoint_json(&wg, "", 0, None)
+}
+
+fn run_parse_xray_cli(args: &[String]) -> Result<i32, String> {
+    let mut xray = false;
+    let mut output_path: Option<String> = None;
+    let mut input_path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--xray" => xray = true,
+            "-o" | "--output" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    return Err("missing value for -o/--output".to_string());
+                };
+                output_path = Some(p.clone());
+            }
+            s if s.starts_with("--output=") => {
+                output_path = Some(s.trim_start_matches("--output=").to_string());
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag for parse: {s}"));
+            }
+            s => {
+                if input_path.is_some() {
+                    return Err("parse expects exactly one input file".to_string());
+                }
+                input_path = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    if !xray {
+        return Err("hiddify-core-rs parse only handles --xray (use HiddifyCli parse for full sing-box validation)".to_string());
+    }
+    let Some(path) = input_path else {
+        return Err("usage: hiddify-core-rs parse --xray [-o <output>] <input>".to_string());
+    };
+    let data = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+    let out = hiddify_config_conv::share_links_to_xray_json(&data)
+        .map_err(|e| format!("convert share links to xray json: {e}"))?;
+    if let Some(dest) = output_path {
+        fs::write(&dest, out.as_bytes()).map_err(|e| format!("write {dest}: {e}"))?;
+        println!("result successfully written to  {dest}");
+    } else {
+        io::stdout()
+            .write_all(out.as_bytes())
+            .map_err(|e| format!("write stdout: {e}"))?;
+    }
+    Ok(0)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(code) = hiddify_service_ctl::try_dispatch_cli(&args) {
@@ -132,6 +187,66 @@ fn main() {
         let _ = io::stdout().flush();
         return;
     }
-    eprintln!("usage: hiddify-core-rs <call <op> | strip-macho-unwind <lib.a> | admin_bgservice <subcmd> | tunnel <subcmd>>");
+    if args.len() == 2 && args[1] == "warp" {
+        match run_warp_cli() {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("warp error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+    if args.len() >= 2 && args[1] == "parse" {
+        match run_parse_xray_cli(&args[2..]) {
+            Ok(code) => process::exit(code),
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+        }
+    }
+    if args.len() == 3 && args[1] == "restore-system-proxy" {
+        if let Err(e) = hiddify_service_ctl::restore_system_proxy_darwin(&args[2]) {
+            eprintln!("restore-system-proxy error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    eprintln!("usage: hiddify-core-rs <call <op> | warp | parse --xray [-o <out>] <in> | restore-system-proxy <addr> | strip-macho-unwind <lib.a> | admin_bgservice <subcmd> | tunnel <subcmd>>");
     process::exit(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_xray_cli_to_file() {
+        let dir = std::env::temp_dir().join(format!("hiddify-parse-xray-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let in_file = dir.join("links.txt");
+        let out_file = dir.join("xray.json");
+        fs::write(
+            &in_file,
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws#TestNode\n",
+        )
+        .unwrap();
+
+        let args = vec![
+            "--xray".to_string(),
+            "-o".to_string(),
+            out_file.to_string_lossy().into_owned(),
+            in_file.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_parse_xray_cli(&args).unwrap(), 0);
+        let written = fs::read_to_string(&out_file).unwrap();
+        assert!(written.contains("\"outbounds\""));
+        assert!(written.contains("example.com"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

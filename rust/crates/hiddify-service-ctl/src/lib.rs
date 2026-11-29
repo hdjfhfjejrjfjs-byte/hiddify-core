@@ -3,6 +3,8 @@
 
 pub mod elevate;
 pub mod grpc_client;
+pub mod host_net;
+pub mod process;
 pub mod secret;
 pub mod service;
 
@@ -12,6 +14,12 @@ pub use grpc_client::{
     decode_admin_bg_response, disconnect_admin_bg, encode_start_request, exit_admin_bg_service,
     invoke_admin_bg_unary, is_port_in_use, AdminBgResponse, AdminBgStartRequest,
 };
+pub use host_net::{
+    parse_network_services, prepare_router_host, prepare_router_host_at, proxy_points_at,
+    restore_router_host, restore_router_host_at, restore_system_proxy_darwin, split_host_port,
+    HostLogEntry, RouterHostPrepareResult,
+};
+pub use process::{process_alive, raise_priority};
 pub use secret::{
     build_stamp_path, control_data_dir, control_secret_path, ensure_control_secret, install_owner,
     load_control_secret, read_binary_stamp, same_build, write_running_binary_stamp,

@@ -382,6 +382,54 @@ func ExecuteCmd(exe string, background bool, args ...string) (string, error) {
 	return resp.Output, err
 }
 
+func RaiseProcessPriority(pid int32) {
+	_ = invokeJSON[struct{}]("process_raise_priority", map[string]any{
+		"pid": pid,
+	}, nil)
+}
+
+func ProcessAlive(pid int32) bool {
+	var resp struct {
+		Alive bool `json:"alive"`
+	}
+	if err := invokeJSON("process_alive", map[string]any{
+		"pid": pid,
+	}, &resp); err != nil {
+		return false
+	}
+	return resp.Alive
+}
+
+type HostLogEntry struct {
+	Level   string `json:"level"`
+	Message string `json:"message"`
+}
+
+func PrepareRouterHost() ([]HostLogEntry, map[string]string) {
+	var resp struct {
+		Logs  []HostLogEntry    `json:"logs"`
+		Saved map[string]string `json:"saved"`
+	}
+	if err := invokeJSON("prepare_router_host", nil, &resp); err != nil {
+		return nil, nil
+	}
+	return resp.Logs, resp.Saved
+}
+
+func RestoreRouterHost(saved map[string]string) {
+	var req any
+	if len(saved) > 0 {
+		req = map[string]any{"saved": saved}
+	}
+	_ = invokeJSON[struct{}]("restore_router_host", req, nil)
+}
+
+func RestoreSystemProxyDarwin(address string) error {
+	return invokeJSON[struct{}]("restore_system_proxy_darwin", map[string]any{
+		"address": address,
+	}, nil)
+}
+
 // ============================================================================
 // Subsystem 3: Cloudflare WARP Provisioning & Endpoint Randomizer
 // ============================================================================

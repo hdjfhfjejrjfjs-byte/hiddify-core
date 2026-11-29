@@ -27,6 +27,12 @@ New
 
 Fix
 ~~~
+- Migrate cross-platform process priority/EcoQoS anti-throttling and liveness
+  probes (`v2/hcore/hprocess`), Linux router-mode sysctl/modprobe preparation
+  and restoration (`router_host_linux.go`), macOS leftover system-proxy
+  restoration (`system_proxy_restore_darwin.go`), and standalone `warp` /
+  `parse --xray` / `restore-system-proxy` CLI subcommands into Rust
+  (`hiddify-service-ctl` and `hiddify-core-rs`). [hiddify]
 - Replace the LevelDB/gob store with atomic per-key JSON files (no retry-sleep
   lock contention), unify the Windows/macOS/Linux desktop launchers into one
   minimal `#![no_std]` Rust binary (`cmd/launcher`), move foreground diagnostics

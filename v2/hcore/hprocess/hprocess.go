@@ -6,15 +6,20 @@ package hprocess
 import (
 	"os"
 	"time"
+
+	"github.com/hiddify/hiddify-core/internal/rustbridge"
 )
+
+// RaisePriority takes the process out of the background/EcoQoS throttling band via
+// `hiddify-service-ctl::process::raise_priority` (Darwin PRIO_DARWIN_PROCESS / Windows
+// ABOVE_NORMAL + SetProcessInformation).
+func RaisePriority() {
+	rustbridge.RaiseProcessPriority(int32(os.Getpid()))
+}
 
 // Alive reports whether the process with the id is still running.
 func Alive(pid int32) bool {
-	process, err := os.FindProcess(int(pid))
-	if err != nil {
-		return false
-	}
-	return processSignalAlive(process)
+	return rustbridge.ProcessAlive(pid)
 }
 
 // WaitOwnerGone returns true once the process pid has been gone for two checks in a row, or false

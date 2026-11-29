@@ -399,6 +399,74 @@ pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
             }
         }
 
+        "process_raise_priority" => {
+            #[derive(Deserialize, Default)]
+            struct Req {
+                #[serde(default)]
+                pid: i32,
+            }
+            let parsed: Req = if req.is_empty() {
+                Req::default()
+            } else {
+                match serde_json::from_slice(req) {
+                    Ok(r) => r,
+                    Err(e) => return err_json(e.to_string()),
+                }
+            };
+            hiddify_service_ctl::raise_priority(parsed.pid);
+            ok_json(json!({}))
+        }
+
+        "process_alive" => {
+            #[derive(Deserialize)]
+            struct Req {
+                pid: i32,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            ok_json(json!({ "alive": hiddify_service_ctl::process_alive(parsed.pid) }))
+        }
+
+        "prepare_router_host" => {
+            let res = hiddify_service_ctl::prepare_router_host();
+            ok_json(json!({ "logs": res.logs, "saved": res.saved }))
+        }
+
+        "restore_router_host" => {
+            #[derive(Deserialize, Default)]
+            struct Req {
+                #[serde(default)]
+                saved: Option<BTreeMap<String, String>>,
+            }
+            let parsed: Req = if req.is_empty() {
+                Req::default()
+            } else {
+                match serde_json::from_slice(req) {
+                    Ok(r) => r,
+                    Err(e) => return err_json(e.to_string()),
+                }
+            };
+            hiddify_service_ctl::restore_router_host(parsed.saved);
+            ok_json(json!({}))
+        }
+
+        "restore_system_proxy_darwin" => {
+            #[derive(Deserialize)]
+            struct Req {
+                address: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::restore_system_proxy_darwin(&parsed.address) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
         // --------------------------------------------------------------------
         // Subsystem 3: Cloudflare WARP Provisioning & Endpoint Randomizer
         // --------------------------------------------------------------------
