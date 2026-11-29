@@ -52,7 +52,7 @@ impl DuplicateNames {
     }
 }
 
-fn free_name<F>(name: &str, mut n: usize, mut taken: F) -> String
+pub fn free_name<F>(name: &str, mut n: usize, mut taken: F) -> String
 where
     F: FnMut(&str) -> bool,
 {

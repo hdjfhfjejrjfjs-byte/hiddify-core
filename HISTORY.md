@@ -33,6 +33,12 @@ Fix
   scrubbing/packaging/`age` encryption to `libhiddify_rust`, isolate dev-only
   modules behind `with_dev_tools`, and remove unreferenced extension/profile
   dead code. [hiddify]
+- Migrate `ray2sing` (40+ proxy/tunnel share-link & subscription parsers,
+  chains, `finalmask`, `xhttp`/`xdrive`, WG/AWG/WARP/OpenVPN, and optional
+  `wasm` entrypoint), sing-box JSON normalization / legacy WireGuard migration /
+  duplicate tag numbering, and SHA-256 stable proxy tag remapping into the
+  pure-Rust `hiddify-config-conv` crate, removing the `ray2sing` Go submodule.
+  [hiddify]
 - Migrate heterogeneous configuration converters (Xray JSON <-> share links and
   Clash/Clash.Meta YAML -> sing-box JSON), OS service lifecycle and `h2c` gRPC
   control client (`HiddifyAdminBG`), Cloudflare WARP provisioning, and

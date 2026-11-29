@@ -1,14 +1,26 @@
 //! Pure-Rust heterogeneous proxy config converters (`hiddify-config-conv`):
 //! - Bidirectional Xray JSON <-> Share Links (`xray`)
 //! - Clash / Clash.Meta YAML -> Sing-box JSON (`clash`)
+//! - Share Links / WireGuard / OpenVPN -> Sing-box JSON (`ray2sing`)
+//! - Sing-box JSON normalization & legacy WireGuard migration (`singbox_norm`)
 //! - Duplicate proxy/group tag numbering (`duplicates`)
+//! - Stable proxy tags & canonical SHA-256 fingerprinting (`stable_tags`)
 
 pub mod clash;
 pub mod duplicates;
+pub mod ray2sing;
+pub mod singbox_norm;
+pub mod stable_tags;
 pub mod xray;
 
 pub use clash::{clash_yaml_to_singbox_json, move_amnezia_wireguard_fields, parse_yaml_config, ClashParseResult};
-pub use duplicates::{number_duplicates, DuplicateNames};
+pub use duplicates::{free_name, number_duplicates, DuplicateNames};
+pub use ray2sing::ray_to_singbox_json;
+pub use singbox_norm::{
+    legacy_wireguard_outbound_to_endpoint, move_legacy_wireguard_outbounds,
+    normalize_singbox_config, number_singbox_duplicates,
+};
+pub use stable_tags::{proxy_items, stable_proxy_tags, ProxyItem};
 pub use xray::{share_links_to_xray_json, xray_json_to_share_links, xray_json_value_to_share_links};
 
 #[cfg(test)]

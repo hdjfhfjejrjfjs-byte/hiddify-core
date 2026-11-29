@@ -3,7 +3,7 @@
 
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
-use hiddify_config_conv::ClashParseResult;
+use hiddify_config_conv::{ClashParseResult, ProxyItem};
 use hiddify_diagnostics::ExportDiagnosticsParams;
 use hiddify_service_ctl::AdminBgStartRequest;
 use hiddify_warp::WarpWireguardConfig;
@@ -65,6 +65,122 @@ pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
                 "error": e,
             })),
         },
+
+        "ray_to_singbox" => {
+            #[derive(Deserialize)]
+            struct Req {
+                content: String,
+                #[serde(default)]
+                use_xray_when_possible: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_config_conv::ray_to_singbox_json(
+                &parsed.content,
+                parsed.use_xray_when_possible,
+            ) {
+                Ok(singbox_json) => ok_json(json!({
+                    "singbox_b64": B64_STD.encode(singbox_json.as_bytes()),
+                })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "xray_to_singbox" => {
+            #[derive(Deserialize)]
+            struct Req {
+                structured: Value,
+                #[serde(default)]
+                use_xray_when_possible: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let (links, matched) =
+                hiddify_config_conv::xray_json_value_to_share_links(&parsed.structured);
+            if !matched {
+                return ok_json(json!({ "matched": false }));
+            }
+            match hiddify_config_conv::ray_to_singbox_json(&links, parsed.use_xray_when_possible) {
+                Ok(singbox_json) => ok_json(json!({
+                    "matched": true,
+                    "singbox_b64": B64_STD.encode(singbox_json.as_bytes()),
+                })),
+                Err(e) => ok_json(json!({
+                    "matched": true,
+                    "error": e,
+                })),
+            }
+        }
+
+        "normalize_singbox" => {
+            #[derive(Deserialize)]
+            struct Req {
+                structured: Value,
+                #[serde(default)]
+                full_config: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_config_conv::normalize_singbox_config(
+                parsed.structured,
+                parsed.full_config,
+            ) {
+                Ok(singbox_json) => ok_json(json!({
+                    "singbox_b64": B64_STD.encode(singbox_json.as_bytes()),
+                })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "stable_proxy_tags" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config_b64: String,
+                #[serde(default)]
+                previous: Vec<ProxyItem>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let cfg_bytes = match B64_STD.decode(&parsed.config_b64) {
+                Ok(b) => b,
+                Err(e) => return err_json(format!("decode config_b64: {e}")),
+            };
+            match hiddify_config_conv::stable_proxy_tags(&cfg_bytes, &parsed.previous) {
+                Ok((updated, items, renamed)) => {
+                    let changed = updated.is_some();
+                    let out_b64 = updated
+                        .map(|b| B64_STD.encode(b))
+                        .unwrap_or_default();
+                    ok_json(json!({
+                        "changed": changed,
+                        "config_b64": out_b64,
+                        "items": items,
+                        "renamed": renamed,
+                    }))
+                }
+                Err(e) => err_json(e),
+            }
+        }
+
+        "proxy_items" => {
+            let parsed: Value = match serde_json::from_slice(req) {
+                Ok(v) => v,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let Some(tree) = parsed.as_object() else {
+                return err_json("expected JSON object");
+            };
+            let items = hiddify_config_conv::proxy_items(tree);
+            ok_json(json!({ "items": items }))
+        }
 
         // --------------------------------------------------------------------
         // Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client

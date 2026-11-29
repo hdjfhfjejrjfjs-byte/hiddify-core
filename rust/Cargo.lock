@@ -501,10 +501,15 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "regex",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

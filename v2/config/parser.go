@@ -9,12 +9,23 @@ import (
 	"slices"
 
 	"github.com/hiddify/hiddify-core/internal/rustbridge"
-	"github.com/hiddify/ray2sing/ray2sing"
 	"github.com/sagernet/sing-box/experimental/libbox"
+	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/batch"
 	SJ "github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 )
+
+func ensureSingboxContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if service.FromContext[option.OutboundOptionsRegistry](ctx) == nil {
+		ctx = include.Context(ctx)
+	}
+	return ctx
+}
 
 func ReadContent(ctx context.Context, opt *ReadOptions) ([]byte, error) {
 	if opt.Content == "" {
@@ -36,6 +47,7 @@ func ParseConfig(ctx context.Context, opt *ReadOptions, debug bool, configOpt *H
 }
 
 func ParseConfigBytes(ctx context.Context, opt *ReadOptions, debug bool, configOpt *HiddifyOptions, fullConfig bool) ([]byte, error) {
+	ctx = ensureSingboxContext(ctx)
 	options, err := ParseConfig(ctx, opt, debug, configOpt, fullConfig)
 	if err != nil {
 		return nil, err
@@ -68,13 +80,12 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 	if options, isClash, err := parseClashContent(ctx, content, configOpt); isClash {
 		return options, err
 	}
-	if links, ok := rustbridge.XrayJSONShareLinks(structured); ok {
+	if singboxJSON, ok, err := rustbridge.XrayJSONToSingboxJSON(structured, configOpt.UseXrayCoreWhenPossible); ok {
 		fmt.Printf("Convert using xray json\n")
-		v2ray, err := ray2sing.Ray2SingboxOptions(ctx, links, configOpt.UseXrayCoreWhenPossible)
 		if err != nil {
 			return nil, fmt.Errorf("[XrayJsonParser] %w", err)
 		}
-		return patchConfigOptions(ctx, v2ray, "XrayJsonParser", configOpt)
+		return patchConfigStr(ctx, singboxJSON, "XrayJsonParser", configOpt)
 	}
 	if options, err := parseShareLinks(ctx, content, configOpt); err == nil {
 		return options, nil
@@ -83,64 +94,23 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 }
 
 func parseShareLinks(ctx context.Context, content []byte, configOpt *HiddifyOptions) (*option.Options, error) {
-	v2ray, err := ray2sing.Ray2SingboxOptions(ctx, string(content), configOpt.UseXrayCoreWhenPossible)
+	singboxJSON, err := rustbridge.RayToSingboxJSON(string(content), configOpt.UseXrayCoreWhenPossible)
 	if err != nil {
 		return nil, fmt.Errorf("unable to determine config format")
 	}
-	return patchConfigOptions(ctx, v2ray, "V2rayParser", configOpt)
+	return patchConfigStr(ctx, singboxJSON, "V2rayParser", configOpt)
 }
 
-// parseSingboxContent reads a decoded sing-box / hiddify-core config: a config, one outbound or a list of them.
+// parseSingboxContent reads a decoded sing-box / hiddify-core config via hiddify-config-conv (Rust):
+// a config, one outbound or a list of them, with legacy WireGuard migration, AWG normalization,
+// and duplicate tag numbering.
 func parseSingboxContent(ctx context.Context, structured any, configOpt *HiddifyOptions, fullConfig bool) (*option.Options, error) {
 	fmt.Printf("Convert using singbox\n")
-	var jsonObj map[string]interface{} = make(map[string]interface{})
-	if tmpJsonObj, ok := structured.(map[string]interface{}); ok {
-		if tmpJsonObj["outbounds"] == nil && tmpJsonObj["endpoints"] == nil {
-			// a single outbound object (was wrapping the empty result itself)
-			jsonObj["outbounds"] = []interface{}{tmpJsonObj}
-		} else {
-			if fullConfig || (configOpt != nil && configOpt.EnableFullConfig) {
-				jsonObj = tmpJsonObj
-			} else {
-				if tmpJsonObj["outbounds"] != nil {
-					jsonObj["outbounds"] = tmpJsonObj["outbounds"]
-				}
-				if tmpJsonObj["endpoints"] != nil {
-					jsonObj["endpoints"] = tmpJsonObj["endpoints"]
-				}
-			}
-		}
-	} else if jsonArray, ok := structured.([]interface{}); ok {
-		if len(jsonArray) == 0 {
-			return nil, fmt.Errorf("[SingboxParser] no outbounds found")
-		}
-		outbounds := make([]interface{}, 0, len(jsonArray))
-		for i, item := range jsonArray {
-			itemObj, ok := item.(map[string]interface{})
-			if !ok {
-				return nil, fmt.Errorf("[SingboxParser] outbound at index %d is %T, expected a json object", i, item)
-			}
-			outbounds = append(outbounds, itemObj)
-		}
-		jsonObj["outbounds"] = outbounds
-	} else {
-		return nil, fmt.Errorf("[SingboxParser] incorrect json format: expected a json object or an array of outbound objects, got %T", structured)
-	}
-
-	// the legacy WireGuard outbound was removed from sing-box: use the WireGuard endpoint
-	outbounds, _ := jsonObj["outbounds"].([]interface{})
-	endpoints, _ := jsonObj["endpoints"].([]interface{})
-	if outbounds, endpoints = ray2sing.MoveLegacyWireGuardOutbounds(outbounds, endpoints); len(endpoints) > 0 {
-		jsonObj["outbounds"] = outbounds
-		jsonObj["endpoints"] = ray2sing.MoveAmneziaWireGuardFields(endpoints)
-	}
-	numberSingboxDuplicates(endpoints, outbounds)
-
-	newContent, err := json.MarshalIndent(jsonObj, "", "  ")
+	enableFull := fullConfig || (configOpt != nil && configOpt.EnableFullConfig)
+	newContent, err := rustbridge.NormalizeSingboxJSON(structured, enableFull)
 	if err != nil {
-		return nil, fmt.Errorf("[SingboxParser] %w", err)
+		return nil, err
 	}
-
 	return patchConfigStr(ctx, newContent, "SingboxParser", configOpt)
 }
 
@@ -158,45 +128,8 @@ func parseClashContent(ctx context.Context, content []byte, configOpt *HiddifyOp
 	return options, true, err
 }
 
-// numberSingboxDuplicates numbers the repeated tags of sing-box outbounds and endpoints (see
-// duplicateNames).
-func numberSingboxDuplicates(lists ...[]any) {
-	var items []map[string]any
-	for _, list := range lists {
-		for _, item := range list {
-			if object, isObject := item.(map[string]any); isObject {
-				items = append(items, object)
-			}
-		}
-	}
-	names := make([]string, len(items))
-	for i, item := range items {
-		names[i], _ = item["tag"].(string)
-	}
-	renamed, duplicates := numberDuplicates(names)
-	if !duplicates.has() {
-		return
-	}
-	for i, item := range items {
-		if names[i] != "" {
-			item["tag"] = renamed[i]
-		}
-		if detour, isText := item["detour"].(string); isText {
-			item["detour"] = duplicates.detour(i, detour)
-		}
-		if list, isList := item["outbounds"].([]any); isList {
-			members := make([]string, len(list))
-			for k, member := range list {
-				members[k], _ = member.(string)
-			}
-			for k, member := range duplicates.members(i, members) {
-				list[k] = member
-			}
-		}
-	}
-}
-
 func patchConfigStr(ctx context.Context, content []byte, name string, configOpt *HiddifyOptions) (*option.Options, error) {
+	ctx = ensureSingboxContext(ctx)
 	options := option.Options{}
 	err := options.UnmarshalJSONContext(ctx, content)
 	if err != nil {

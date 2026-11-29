@@ -115,6 +115,101 @@ func ClashYAMLToSingboxJSON(content []byte) ([]byte, bool, error) {
 	return decoded, true, nil
 }
 
+func RayToSingboxJSON(content string, useXrayWhenPossible bool) ([]byte, error) {
+	var resp struct {
+		SingboxB64 string `json:"singbox_b64"`
+	}
+	if err := invokeJSON("ray_to_singbox", map[string]any{
+		"content":                content,
+		"use_xray_when_possible": useXrayWhenPossible,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(resp.SingboxB64)
+}
+
+func XrayJSONToSingboxJSON(structured any, useXrayWhenPossible bool) ([]byte, bool, error) {
+	var resp struct {
+		Matched    bool   `json:"matched"`
+		SingboxB64 string `json:"singbox_b64"`
+		Error      string `json:"error"`
+	}
+	if err := invokeJSON("xray_to_singbox", map[string]any{
+		"structured":             structured,
+		"use_xray_when_possible": useXrayWhenPossible,
+	}, &resp); err != nil {
+		return nil, false, err
+	}
+	if !resp.Matched {
+		return nil, false, nil
+	}
+	if resp.Error != "" {
+		return nil, true, errors.New(resp.Error)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(resp.SingboxB64)
+	if err != nil {
+		return nil, true, err
+	}
+	return decoded, true, nil
+}
+
+func NormalizeSingboxJSON(structured any, fullConfig bool) ([]byte, error) {
+	var resp struct {
+		SingboxB64 string `json:"singbox_b64"`
+	}
+	if err := invokeJSON("normalize_singbox", map[string]any{
+		"structured":  structured,
+		"full_config": fullConfig,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(resp.SingboxB64)
+}
+
+type ProxyItem struct {
+	Tag         string `json:"Tag"`
+	Fingerprint string `json:"Fingerprint"`
+}
+
+func StableProxyTags(configJSON []byte, previous []ProxyItem) (updated []byte, items []ProxyItem, renamed int, err error) {
+	if previous == nil {
+		previous = []ProxyItem{}
+	}
+	var resp struct {
+		Changed   bool        `json:"changed"`
+		ConfigB64 string      `json:"config_b64"`
+		Items     []ProxyItem `json:"items"`
+		Renamed   int         `json:"renamed"`
+	}
+	if err := invokeJSON("stable_proxy_tags", map[string]any{
+		"config_b64": base64.StdEncoding.EncodeToString(configJSON),
+		"previous":   previous,
+	}, &resp); err != nil {
+		return nil, nil, 0, err
+	}
+	if resp.Changed {
+		updated, err = base64.StdEncoding.DecodeString(resp.ConfigB64)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	return updated, resp.Items, resp.Renamed, nil
+}
+
+func ProxyItemsFromJSON(tree map[string]any) []ProxyItem {
+	raw, err := json.Marshal(tree)
+	if err != nil {
+		return nil
+	}
+	var resp struct {
+		Items []ProxyItem `json:"items"`
+	}
+	if err := invokeJSON("proxy_items", raw, &resp); err != nil {
+		return nil
+	}
+	return resp.Items
+}
+
 // ============================================================================
 // Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client
 // ============================================================================

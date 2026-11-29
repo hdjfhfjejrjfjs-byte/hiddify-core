@@ -7,7 +7,6 @@ go 1.27.3
 godebug multipathtcp=0
 
 require (
-	github.com/hiddify/ray2sing v0.0.0-20260209214534-63c82f8c23a6
 	github.com/sagernet/gomobile v0.1.12
 	github.com/sagernet/sing v0.9.7-0.20261023115510-03a6cce64bf7
 	github.com/sagernet/sing-box v1.13.0
@@ -306,8 +305,6 @@ require (
 replace github.com/sagernet/sing-dns => github.com/shtorm-7/sing-dns v0.4.6-extended-1.0.0
 
 replace github.com/ameshkov/dnscrypt/v2 => github.com/shtorm-7/dnscrypt/v2 v2.4.0-extended-1.0.0
-
-replace github.com/hiddify/ray2sing => ./ray2sing
 
 replace github.com/sagernet/sing-box => ./hiddify-sing-box
 
