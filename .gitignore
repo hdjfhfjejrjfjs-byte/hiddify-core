@@ -25,6 +25,7 @@ node_modules
 /hiddify-core.tar.gz
 /cmd/launcher/target
 /cmd/internal/encryptconfig/target
+/cmd/internal/build_libcore/target
 /build
 /archive/
 
