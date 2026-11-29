@@ -124,15 +124,15 @@ lib_install:
 headers:
 	go build -buildmode=c-archive -o $(BINDIR)/ ./platform/desktop2
 
-android: lib_install
+android: lib_install rust-lib-android
 	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" CGO_LDFLAGS="-O2 -g -s -w -Wl,-z,max-page-size=16384" gomobile bind -v -androidapi=21 -javapkg=com.hiddify.core -libname=hiddify-core -tags=$(TAGS) -trimpath -ldflags="$(LDFLAGS)" -target=android -gcflags "all=-N -l" -o $(BINDIR)/$(LIBNAME).aar github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
 
-ios-full: lib_install
+ios-full: lib_install rust-lib-ios-full rust-lib-darwin-amd64 rust-lib-darwin-arm64
 	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
 	mv $(BINDIR)/$(PRODUCT_NAME).xcframework $(BINDIR)/$(LIBNAME).xcframework 
 	cp HiddifyCore.podspec $(BINDIR)/$(LIBNAME).xcframework/
 
-ios: lib_install
+ios: lib_install rust-lib-ios
 	rm -rf build
 	mkdir -p $(BINDIR)
 	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(IOS_TARGET) -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/HiddifyCore.xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
@@ -160,26 +160,25 @@ windows-winres:
 	$$(go env GOPATH)/bin/go-winres make --in ./release/winres/corelauncher.json --out ./cmd/launcher/core --arch amd64 --file-version "$(WIN_FILE_VERSION)" --product-version "$(WIN_FILE_VERSION)"
 	ls -la ./platform/desktop/rsrc_windows_amd64.syso ./cmd/launcher/cli_windows_amd64.syso ./cmd/launcher/admin_windows_amd64.syso ./cmd/launcher/core_windows_amd64.syso
 
-windows-amd64: prepare windows-winres
+windows-amd64: prepare windows-winres rust-lib-windows-amd64
 	rm -rf $(BINDIR)/*
 	$(MAKE) BINDIR=$(BINDIR) fetch-libcronet-windows_amd64.dll
 	env GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc  $(GOBUILDLIB_WINDOWS) -tags $(TAGS),$(WINDOWS_ADD_TAGS)   -o $(BINDIR)/$(LIBNAME).dll ./platform/desktop
 	echo "core built, now building cli" 
 	ls -R $(BINDIR)/
-	# The launchers are one minimal #![no_std] Rust crate (cmd/launcher) built three ways; each
-	# calls parseCli() in the DLL and links its go-winres .syso (icon, VERSIONINFO, manifest).
+	# The launchers are one minimal #![no_std] Rust crate (cmd/launcher) built for CLI/Engine;
+	# HiddifyAdmin.exe runs service install/uninstall/start/stop in pure Rust without hiddify-core.dll.
 	export PATH="$$HOME/.cargo/bin:$$PATH"
 	command -v rustup >/dev/null 2>&1 && rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true
 	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
 	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/cli_windows_amd64.syso" \
 		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --target x86_64-pc-windows-gnu
 	cp ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/$(WIN_CLINAME).exe
-	# HiddifyAdmin.exe: GUI subsystem, requireAdministrator manifest and the app icon; the only
-	# binary that triggers a UAC prompt (VPN service install).
-	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
+	# HiddifyAdmin.exe: GUI subsystem, requireAdministrator manifest and the app icon; pure-Rust
+	# service lifecycle dispatcher (lazily loads hiddify-core.dll only if invoked by SCM for `run`).
 	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/admin_windows_amd64.syso" \
-		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --features gui --target x86_64-pc-windows-gnu
-	cp ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/HiddifyAdmin.exe
+		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-admin --target x86_64-pc-windows-gnu
+	cp ./rust/target/x86_64-pc-windows-gnu/release/hiddify-admin.exe $(BINDIR)/HiddifyAdmin.exe
 	# HiddifyCoreEngine.exe: the proxy engine's process, GUI subsystem (no console window), shown as
 	# Hiddify Core Engine with the core icon.
 	rm -rf $(BINDIR)/core
@@ -249,6 +248,17 @@ build-linux: prepare
 	mkdir -p $(BINDIR)/lib
 
 	$(load_cronet_env)
+	export PATH="$$HOME/.cargo/bin:$$PATH"; \
+	case "$(ARCH)-$${VARIANT:-glibc}" in \
+		amd64-musl) RUST_TARGET=x86_64-unknown-linux-musl; RUST_LIB_SUB=linux_amd64_musl ;; \
+		arm64-musl) RUST_TARGET=aarch64-unknown-linux-musl; RUST_LIB_SUB=linux_arm64_musl ;; \
+		arm64-*)    RUST_TARGET=aarch64-unknown-linux-gnu;  RUST_LIB_SUB=linux_arm64 ;; \
+		*)          RUST_TARGET=x86_64-unknown-linux-gnu;   RUST_LIB_SUB=linux_amd64 ;; \
+	esac; \
+	command -v rustup >/dev/null 2>&1 && rustup target add "$$RUST_TARGET" >/dev/null 2>&1 || true; \
+	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$RUST_TARGET"; \
+	mkdir -p ./rust/lib/"$$RUST_LIB_SUB"; \
+	cp ./rust/target/"$$RUST_TARGET"/release/libhiddify_core_rs.a ./rust/lib/"$$RUST_LIB_SUB"/libhiddify_core_rs.a
 	FINAL_TAGS=$(TAGS); \
 	if [ "$${VARIANT}" = "musl" ]; then \
 		FINAL_TAGS=$${FINAL_TAGS},with_musl; \
@@ -294,16 +304,16 @@ linux-custom: prepare  install_cronet
 	chmod +x $(BINDIR)/$(CLINAME)
 	make webui
 
-macos-amd64:
+macos-amd64: rust-lib-darwin-amd64
 	env GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-mmacosx-version-min=10.11 -O2" CGO_LDFLAGS="-mmacosx-version-min=10.11 -O2 -lpthread" CGO_ENABLED=1 go build -trimpath -ldflags="$(EMBED_LDFLAGS)" -tags $(call tags,$(TAGS) $(MACOS_ADD_TAGS)) -buildmode=c-shared -o $(BINDIR)/$(LIBNAME)-amd64.dylib ./platform/desktop
-macos-arm64:
+macos-arm64: rust-lib-darwin-arm64
 	env GOOS=darwin GOARCH=arm64 CGO_CFLAGS="-mmacosx-version-min=10.11 -O2" CGO_LDFLAGS="-mmacosx-version-min=10.11 -O2 -lpthread" CGO_ENABLED=1 go build -trimpath -ldflags="$(EMBED_LDFLAGS)" -tags $(call tags,$(TAGS) $(MACOS_ADD_TAGS)) -buildmode=c-shared -o $(BINDIR)/$(LIBNAME)-arm64.dylib ./platform/desktop
 
 # Packet-tunnel / system-extension bind: the macOS VPN mode, so the same tags as the macOS dylib.
 TUNNEL_TAGS=$(call tags,$(TAGS) $(MACOS_ADD_TAGS))
 
 .PHONY: macos-tunnel
-macos-tunnel: lib_install
+macos-tunnel: lib_install rust-lib-darwin-amd64 rust-lib-darwin-arm64
 	rm -rf build
 	mkdir -p $(BINDIR)
 	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(MACOS_TUNNEL_TARGET) -macosversion 12.0 -libname HiddifyTunnelCore -tags $(TUNNEL_TAGS) \
@@ -340,7 +350,86 @@ macos-lite: prepare
 	cp $(BINDIR)/$(LIBNAME).dylib ./$(LIBNAME).dylib
 
 
-prepare: 
+.PHONY: rust-lib-host rust-lib-darwin-amd64 rust-lib-darwin-arm64 rust-lib-ios rust-lib-ios-full rust-lib-android rust-lib-windows-amd64 cli
+rust-lib-host:
+	@export PATH="$$HOME/.cargo/bin:$$PATH"; \
+	goos=$$(go env GOOS); goarch=$$(go env GOARCH); \
+	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --bin hiddify-core-rs; \
+	mkdir -p ./rust/lib/$${goos}_$${goarch}; \
+	cp ./rust/target/release/libhiddify_core_rs.a ./rust/lib/$${goos}_$${goarch}/libhiddify_core_rs.a; \
+	if [ "$$goos" = "darwin" ]; then \
+		./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/$${goos}_$${goarch}/libhiddify_core_rs.a; \
+		ranlib ./rust/lib/$${goos}_$${goarch}/libhiddify_core_rs.a; \
+	fi
+
+rust-lib-darwin-amd64:
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	(command -v rustup >/dev/null 2>&1 && rustup target add x86_64-apple-darwin >/dev/null 2>&1 || true) && \
+	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-core-rs && \
+	MACOSX_DEPLOYMENT_TARGET=10.15 cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target x86_64-apple-darwin && \
+	mkdir -p ./rust/lib/darwin_amd64 && \
+	cp ./rust/target/x86_64-apple-darwin/release/libhiddify_core_rs.a ./rust/lib/darwin_amd64/libhiddify_core_rs.a && \
+	./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/darwin_amd64/libhiddify_core_rs.a && \
+	ranlib ./rust/lib/darwin_amd64/libhiddify_core_rs.a
+
+rust-lib-darwin-arm64:
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	(command -v rustup >/dev/null 2>&1 && rustup target add aarch64-apple-darwin >/dev/null 2>&1 || true) && \
+	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-core-rs && \
+	MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target aarch64-apple-darwin && \
+	mkdir -p ./rust/lib/darwin_arm64 && \
+	cp ./rust/target/aarch64-apple-darwin/release/libhiddify_core_rs.a ./rust/lib/darwin_arm64/libhiddify_core_rs.a && \
+	./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/darwin_arm64/libhiddify_core_rs.a && \
+	ranlib ./rust/lib/darwin_arm64/libhiddify_core_rs.a
+
+rust-lib-ios:
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-core-rs && \
+	for pair in aarch64-apple-ios:ios_arm64 aarch64-apple-ios-sim:ios_arm64_simulator x86_64-apple-ios:ios_amd64_simulator; do \
+		triple=$${pair%%:*}; dir=$${pair##*:}; \
+		command -v rustup >/dev/null 2>&1 && rustup target add "$$triple" >/dev/null 2>&1 || true; \
+		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$triple"; \
+		mkdir -p ./rust/lib/"$$dir"; \
+		cp ./rust/target/"$$triple"/release/libhiddify_core_rs.a ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
+		./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
+		ranlib ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
+	done
+
+rust-lib-ios-full: rust-lib-ios
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	for pair in aarch64-apple-tvos:tvos_arm64 aarch64-apple-tvos-sim:tvos_arm64_simulator x86_64-apple-tvos:tvos_amd64_simulator; do \
+		triple=$${pair%%:*}; dir=$${pair##*:}; \
+		command -v rustup >/dev/null 2>&1 && rustup target add "$$triple" >/dev/null 2>&1 || true; \
+		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$triple"; \
+		mkdir -p ./rust/lib/"$$dir"; \
+		cp ./rust/target/"$$triple"/release/libhiddify_core_rs.a ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
+		./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
+		ranlib ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
+	done
+
+rust-lib-android:
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	for pair in aarch64-linux-android:android_arm64 armv7-linux-androideabi:android_arm x86_64-linux-android:android_amd64 i686-linux-android:android_386; do \
+		triple=$${pair%%:*}; dir=$${pair##*:}; \
+		command -v rustup >/dev/null 2>&1 && rustup target add "$$triple" >/dev/null 2>&1 || true; \
+		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$triple"; \
+		mkdir -p ./rust/lib/"$$dir"; \
+		cp ./rust/target/"$$triple"/release/libhiddify_core_rs.a ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
+	done
+
+rust-lib-windows-amd64:
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	(command -v rustup >/dev/null 2>&1 && rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true) && \
+	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target x86_64-pc-windows-gnu && \
+	mkdir -p ./rust/lib/windows_amd64 && \
+	cp ./rust/target/x86_64-pc-windows-gnu/release/libhiddify_core_rs.a ./rust/lib/windows_amd64/libhiddify_core_rs.a
+
+cli: rust-lib-host
+	mkdir -p $(BINDIR)
+	CGO_ENABLED=1 go build -ldflags="$(LDFLAGS)" -trimpath -tags $(CLI_TAGS) -o $(BINDIR)/$(CLINAME) ./cmd/main
+	chmod +x $(BINDIR)/$(CLINAME)
+
+prepare: rust-lib-host
 	go mod tidy
 
 # Print a Makefile variable, e.g. `make -s print-CLI_TAGS` (used by CI).

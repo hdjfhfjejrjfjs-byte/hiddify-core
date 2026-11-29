@@ -33,6 +33,12 @@ Fix
   scrubbing/packaging/`age` encryption to `libhiddify_rust`, isolate dev-only
   modules behind `with_dev_tools`, and remove unreferenced extension/profile
   dead code. [hiddify]
+- Migrate heterogeneous configuration converters (Xray JSON <-> share links and
+  Clash/Clash.Meta YAML -> sing-box JSON), OS service lifecycle and `h2c` gRPC
+  control client (`HiddifyAdminBG`), Cloudflare WARP provisioning, and
+  background diagnostics scrubbing/archiving to pure-Rust workspace crates
+  (`rust/crates/*`), removing `libxray`, `clash2singbox`, `yaml.v3`, `warp-plus`,
+  `kardianos/service`, and `go-acl`. [hiddify]
 - Keep top looks at the proxies at rest again every hour, and at once when a
   subscription's update brings new ones: a proxy that got faster, a new one, or
   one that failed once and works again takes the place of the slowest kept

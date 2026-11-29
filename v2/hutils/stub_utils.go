@@ -2,18 +2,22 @@
 
 package hutils
 
-import "os"
+import (
+	"os"
+
+	"github.com/hiddify/hiddify-core/internal/rustbridge"
+)
 
 func TunAllowed() bool {
-	return false
+	return rustbridge.TunAllowed()
 }
 
 func ExecuteCmd(executablePath string, background bool, args ...string) (string, error) {
-	return "", nil
+	return rustbridge.ExecuteCmd(executablePath, background, args...)
 }
 
 func IsAdmin() bool {
-	return os.Getuid() == 0
+	return rustbridge.IsAdmin()
 }
 
 func Chmod(path string, mode os.FileMode) error {

@@ -1,0 +1,597 @@
+//! Unified C-ABI (`libhiddify_core_rs.a`) and JSON dispatcher across all 4 Rust crates:
+//! `hiddify-config-conv`, `hiddify-service-ctl`, `hiddify-warp`, and `hiddify-diagnostics`.
+
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
+use hiddify_config_conv::ClashParseResult;
+use hiddify_diagnostics::ExportDiagnosticsParams;
+use hiddify_service_ctl::AdminBgStartRequest;
+use hiddify_warp::WarpWireguardConfig;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_char, CString};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::slice;
+
+fn ok_json(mut payload: Value) -> Vec<u8> {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+    }
+    serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"ok":true}"#.to_vec())
+}
+
+fn err_json(msg: impl AsRef<str>) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "ok": false,
+        "error": msg.as_ref(),
+    }))
+    .unwrap_or_else(|_| br#"{"ok":false,"error":"internal serialization error"}"#.to_vec())
+}
+
+pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
+    match op {
+        // --------------------------------------------------------------------
+        // Subsystem 1: Config Converters (Xray, Clash, YAML)
+        // --------------------------------------------------------------------
+        "xray_to_links" => {
+            let raw_str = String::from_utf8_lossy(req);
+            let (links, matched) = hiddify_config_conv::xray_json_to_share_links(&raw_str);
+            ok_json(json!({ "matched": matched, "links": links }))
+        }
+
+        "links_to_xray" => {
+            let text = String::from_utf8_lossy(req);
+            match hiddify_config_conv::share_links_to_xray_json(&text) {
+                Ok(xray_json) => ok_json(json!({ "xray_json": xray_json })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "parse_yaml" => match hiddify_config_conv::parse_yaml_config(req) {
+            Some(val) => ok_json(json!({ "is_yaml": true, "json": val })),
+            None => ok_json(json!({ "is_yaml": false })),
+        },
+
+        "clash_to_singbox" => match hiddify_config_conv::clash_yaml_to_singbox_json(req) {
+            ClashParseResult::NotClash => ok_json(json!({ "is_clash": false })),
+            ClashParseResult::Converted(singbox_json) => ok_json(json!({
+                "is_clash": true,
+                "singbox_b64": B64_STD.encode(singbox_json.as_bytes()),
+            })),
+            ClashParseResult::Error(e) => ok_json(json!({
+                "is_clash": true,
+                "error": e,
+            })),
+        },
+
+        // --------------------------------------------------------------------
+        // Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client
+        // --------------------------------------------------------------------
+        "service_ctl" => {
+            #[derive(Deserialize)]
+            struct Req {
+                action: String,
+                #[serde(default)]
+                executable: String,
+                #[serde(default)]
+                owner: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            if !parsed.owner.is_empty() {
+                std::env::set_var("HIDDIFY_ADMIN_BG_OWNER", &parsed.owner);
+            }
+            let exe_opt = if parsed.executable.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&parsed.executable))
+            };
+            let (code, message) =
+                hiddify_service_ctl::control_service(&parsed.action, exe_opt.as_deref());
+            ok_json(json!({ "code": code, "message": message }))
+        }
+
+        "service_cli" => {
+            #[derive(Deserialize)]
+            struct Req {
+                args: Vec<String>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::try_dispatch_cli(&parsed.args) {
+                Some(code) => ok_json(json!({ "handled": true, "code": code })),
+                None => ok_json(json!({ "handled": false, "code": 0 })),
+            }
+        }
+
+        "ensure_secret" => {
+            #[derive(Deserialize)]
+            struct Req {
+                #[serde(default)]
+                owner: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::ensure_control_secret(&parsed.owner) {
+                Ok(secret) => ok_json(json!({ "secret": secret })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "load_secret" => match hiddify_service_ctl::load_control_secret() {
+            Ok(secret) => ok_json(json!({ "secret": secret })),
+            Err(e) => err_json(e),
+        },
+
+        "write_stamp" => {
+            #[derive(Deserialize)]
+            struct Req {
+                build_id: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::write_running_binary_stamp(&parsed.build_id) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "read_stamp" => match hiddify_service_ctl::read_binary_stamp() {
+            Ok(id) => ok_json(json!({ "build_id": id })),
+            Err(e) => err_json(e),
+        },
+
+        "same_build" => {
+            #[derive(Deserialize)]
+            struct Req {
+                expected: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::same_build(&parsed.expected) {
+                Ok(same) => ok_json(json!({ "same": same })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "connect_from_file" => {
+            #[derive(Deserialize)]
+            struct Req {
+                path: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_service_ctl::connect_from_file(Path::new(&parsed.path)) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "disconnect_admin_bg" => match hiddify_service_ctl::disconnect_admin_bg() {
+            Ok(()) => ok_json(json!({})),
+            Err(e) => err_json(e),
+        },
+
+        "activate_admin_bg" => {
+            #[derive(Deserialize)]
+            struct Req {
+                #[serde(default)]
+                config_content: String,
+                #[serde(default)]
+                config_name: String,
+                #[serde(default)]
+                settings_json: String,
+                #[serde(default)]
+                resources_b64: BTreeMap<String, String>,
+                #[serde(default)]
+                ipv6: bool,
+                #[serde(default)]
+                server_port: i32,
+                #[serde(default)]
+                server_username: String,
+                #[serde(default)]
+                server_password: String,
+                #[serde(default)]
+                strict_route: bool,
+                #[serde(default)]
+                endpoint_independent_nat: bool,
+                #[serde(default)]
+                stack: String,
+                #[serde(default)]
+                disable_memory_limit: bool,
+                #[serde(default)]
+                owner_pid: i32,
+                #[serde(default)]
+                proxy_only: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let mut resources = HashMap::new();
+            for (k, v) in parsed.resources_b64 {
+                if let Ok(b) = B64_STD.decode(&v) {
+                    resources.insert(k, b);
+                }
+            }
+            let opt = AdminBgStartRequest {
+                config_content: parsed.config_content,
+                config_name: parsed.config_name,
+                settings_json: parsed.settings_json,
+                resources,
+                ipv6: parsed.ipv6,
+                server_port: parsed.server_port,
+                server_username: parsed.server_username,
+                server_password: parsed.server_password,
+                strict_route: parsed.strict_route,
+                endpoint_independent_nat: parsed.endpoint_independent_nat,
+                stack: parsed.stack,
+                disable_memory_limit: parsed.disable_memory_limit,
+                owner_pid: parsed.owner_pid,
+                proxy_only: parsed.proxy_only,
+            };
+            match hiddify_service_ctl::activate_admin_bg_service(&opt) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "deactivate_admin_bg" => match hiddify_service_ctl::deactivate_admin_bg_service() {
+            Ok(()) => ok_json(json!({})),
+            Err(e) => err_json(e),
+        },
+
+        "exit_admin_bg" => match hiddify_service_ctl::exit_admin_bg_service() {
+            Ok(exited) => ok_json(json!({ "exited": exited })),
+            Err(e) => err_json(e),
+        },
+
+        "is_admin" => ok_json(json!({ "admin": hiddify_service_ctl::is_admin() })),
+
+        "tun_allowed" => ok_json(json!({ "allowed": hiddify_service_ctl::tun_allowed() })),
+
+        "execute_cmd" => {
+            #[derive(Deserialize)]
+            struct Req {
+                exe: String,
+                background: bool,
+                #[serde(default)]
+                args: Vec<String>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let arg_refs: Vec<&str> = parsed.args.iter().map(|s| s.as_str()).collect();
+            match hiddify_service_ctl::execute_cmd(&parsed.exe, parsed.background, &arg_refs) {
+                Ok(output) => ok_json(json!({ "output": output })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Subsystem 3: Cloudflare WARP Provisioning & Endpoint Randomizer
+        // --------------------------------------------------------------------
+        "warp_info" => {
+            #[derive(Deserialize)]
+            struct Req {
+                #[serde(default)]
+                license: String,
+                #[serde(default)]
+                old_account_id: String,
+                #[serde(default)]
+                old_access_token: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_warp::generate_warp_info(
+                &parsed.license,
+                &parsed.old_account_id,
+                &parsed.old_access_token,
+            ) {
+                Ok((identity, log, cfg)) => ok_json(json!({
+                    "account_id": identity.id,
+                    "access_token": identity.token,
+                    "log": log,
+                    "config": cfg,
+                })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "warp_account_json" => {
+            #[derive(Deserialize)]
+            struct Req {
+                #[serde(default)]
+                license: String,
+                #[serde(default)]
+                account_id: String,
+                #[serde(default)]
+                access_token: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_warp::generate_warp_account_json(
+                &parsed.license,
+                &parsed.account_id,
+                &parsed.access_token,
+            ) {
+                Ok(j) => ok_json(json!({ "json": j })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "warp_singbox_json" => {
+            #[derive(Deserialize)]
+            struct Req {
+                config: WarpWireguardConfig,
+                #[serde(default)]
+                host: String,
+                #[serde(default)]
+                port: u16,
+                #[serde(default)]
+                noise: Option<Value>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_warp::wireguard_to_singbox_endpoint_json(
+                &parsed.config,
+                &parsed.host,
+                parsed.port,
+                parsed.noise.as_ref(),
+            ) {
+                Ok(j) => ok_json(json!({ "json": j })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "warp_random_endpoint" => {
+            #[derive(Deserialize)]
+            struct Req {
+                v4: bool,
+                v6: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_warp::random_warp_endpoint(parsed.v4, parsed.v6) {
+                Ok(ep) => ok_json(json!({
+                    "addr": ep.to_string(),
+                    "ip": ep.ip().to_string(),
+                    "port": ep.port(),
+                })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Subsystem 4: Diagnostics Scrubbing & Zip Export
+        // --------------------------------------------------------------------
+        "sanitize_config_json" => match hiddify_diagnostics::sanitize_config_json(req) {
+            Some(sanitized) => ok_json(json!({
+                "valid": true,
+                "json_b64": B64_STD.encode(sanitized),
+            })),
+            None => ok_json(json!({ "valid": false })),
+        },
+
+        "list_crash_reports" => {
+            #[derive(Deserialize)]
+            struct Req {
+                working_path: String,
+                #[serde(default)]
+                live_files: Option<Vec<String>>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let reports = hiddify_diagnostics::list_crash_reports(
+                Path::new(&parsed.working_path),
+                parsed.live_files.as_deref(),
+            );
+            ok_json(json!({ "reports": reports }))
+        }
+
+        "app_relative_path" => {
+            let p = String::from_utf8_lossy(req);
+            ok_json(json!({ "path": hiddify_diagnostics::app_relative_path(&p) }))
+        }
+
+        "add_app_summary" => {
+            #[derive(Deserialize)]
+            struct Req {
+                metadata: Map<String, Value>,
+                app_info_b64: String,
+            }
+            let mut parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let app_info = B64_STD.decode(&parsed.app_info_b64).unwrap_or_default();
+            hiddify_diagnostics::add_app_summary(&mut parsed.metadata, &app_info);
+            ok_json(json!({ "metadata": parsed.metadata }))
+        }
+
+        "report_name" => {
+            #[derive(Deserialize)]
+            struct Req {
+                working_path: String,
+                stamp: String,
+                inline: bool,
+                copy_of_last: bool,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let name = hiddify_diagnostics::report_name(
+                Path::new(&parsed.working_path),
+                &parsed.stamp,
+                parsed.inline,
+                parsed.copy_of_last,
+            );
+            ok_json(json!({ "name": name }))
+        }
+
+        "export_diagnostics" => {
+            #[derive(Deserialize)]
+            struct Req {
+                working_path: String,
+                temp_path: String,
+                #[serde(default)]
+                destination_path: String,
+                #[serde(default)]
+                inline: bool,
+                #[serde(default)]
+                generic_files_b64: BTreeMap<String, String>,
+                #[serde(default)]
+                extra_files_b64: BTreeMap<String, String>,
+                #[serde(default)]
+                mode: String,
+                #[serde(default)]
+                os: String,
+                #[serde(default)]
+                arch: String,
+                #[serde(default)]
+                core_version: String,
+                #[serde(default)]
+                core_commit: String,
+                #[serde(default)]
+                go_version: String,
+                #[serde(default)]
+                core_state: String,
+                #[serde(default)]
+                network_diagnostics: Value,
+                #[serde(default)]
+                live_crash_files: Option<Vec<String>>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let mut generic_files = BTreeMap::new();
+            for (k, v) in parsed.generic_files_b64 {
+                if let Ok(b) = B64_STD.decode(&v) {
+                    generic_files.insert(k, b);
+                }
+            }
+            let mut extra_files = BTreeMap::new();
+            for (k, v) in parsed.extra_files_b64 {
+                if let Ok(b) = B64_STD.decode(&v) {
+                    extra_files.insert(k, b);
+                }
+            }
+            let params = ExportDiagnosticsParams {
+                working_path: PathBuf::from(parsed.working_path),
+                temp_path: PathBuf::from(parsed.temp_path),
+                destination_path: parsed.destination_path,
+                inline: parsed.inline,
+                generic_files,
+                extra_files,
+                mode: parsed.mode,
+                os: parsed.os,
+                arch: parsed.arch,
+                core_version: parsed.core_version,
+                core_commit: parsed.core_commit,
+                go_version: parsed.go_version,
+                core_state: parsed.core_state,
+                network_diagnostics: parsed.network_diagnostics,
+                live_crash_files: parsed.live_crash_files,
+            };
+            match hiddify_diagnostics::export_diagnostics(&params) {
+                Ok((path, encrypted)) => ok_json(json!({ "path": path, "encrypted": encrypted })),
+                Err(e) => err_json(e),
+            }
+        }
+
+        "create_zip_archive" => {
+            #[derive(Deserialize)]
+            struct Req {
+                source: String,
+                destination: String,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            match hiddify_diagnostics::create_sanitized_zip_archive(
+                Path::new(&parsed.source),
+                Path::new(&parsed.destination),
+            ) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
+        _ => err_json(format!("unknown rustbridge op: {op}")),
+    }
+}
+
+/// Primary C-ABI entrypoint called by `v2/internal/rustbridge`.
+///
+/// # Safety
+/// `op_ptr` (`op_len` bytes) and `req_ptr` (`req_len` bytes) must be valid readable ranges when non-zero length.
+/// Returns a heap-allocated NUL-terminated UTF-8 JSON string that MUST be freed with `hiddify_rs_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_rs_call(
+    op_ptr: *const u8,
+    op_len: usize,
+    req_ptr: *const u8,
+    req_len: usize,
+) -> *mut c_char {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        let op_bytes = if op_len == 0 || op_ptr.is_null() {
+            &[][..]
+        } else {
+            slice::from_raw_parts(op_ptr, op_len)
+        };
+        let req_bytes = if req_len == 0 || req_ptr.is_null() {
+            &[][..]
+        } else {
+            slice::from_raw_parts(req_ptr, req_len)
+        };
+        let op = String::from_utf8_lossy(op_bytes);
+        dispatch_op(&op, req_bytes)
+    }));
+
+    let mut resp = match outcome {
+        Ok(bytes) => bytes,
+        Err(_) => err_json("panic caught across Rust FFI boundary"),
+    };
+    resp.retain(|&b| b != 0);
+    // Safety: interior NULs stripped above.
+    CString::from_vec_unchecked(resp).into_raw()
+}
+
+/// Frees a C string previously returned by `hiddify_rs_call`.
+///
+/// # Safety
+/// `ptr` must be null or returned by `hiddify_rs_call` and freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn hiddify_rs_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
+}

@@ -1,0 +1,494 @@
+package rustbridge
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"strings"
+)
+
+type baseEnvelope struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+}
+
+func invokeJSON[T any](op string, req any, out *T) error {
+	var reqBytes []byte
+	var err error
+	switch v := req.(type) {
+	case nil:
+		reqBytes = []byte("{}")
+	case []byte:
+		reqBytes = v
+	case string:
+		reqBytes = []byte(v)
+	default:
+		reqBytes, err = json.Marshal(v)
+		if err != nil {
+			return err
+		}
+	}
+	respBytes, err := rawCall(op, reqBytes)
+	if err != nil {
+		return err
+	}
+	var env baseEnvelope
+	if err := json.Unmarshal(respBytes, &env); err != nil {
+		return fmt.Errorf("rustbridge: invalid JSON response from %q: %w", op, err)
+	}
+	if !env.OK {
+		if strings.HasPrefix(env.Error, "not_found:") {
+			return fmt.Errorf("%w: %s", os.ErrNotExist, strings.TrimSpace(strings.TrimPrefix(env.Error, "not_found:")))
+		}
+		return errors.New(env.Error)
+	}
+	if out != nil {
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return fmt.Errorf("rustbridge: decode payload from %q: %w", op, err)
+		}
+	}
+	return nil
+}
+
+// ============================================================================
+// Subsystem 1: Config Converters (Xray, Clash, YAML)
+// ============================================================================
+
+func XrayJSONShareLinks(structured any) (string, bool) {
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		return "", false
+	}
+	var resp struct {
+		Matched bool   `json:"matched"`
+		Links   string `json:"links"`
+	}
+	if err := invokeJSON("xray_to_links", raw, &resp); err != nil {
+		return "", false
+	}
+	return resp.Links, resp.Matched
+}
+
+func ShareLinksToXrayJSON(text string) ([]byte, error) {
+	var resp struct {
+		XrayJSON string `json:"xray_json"`
+	}
+	if err := invokeJSON("links_to_xray", []byte(text), &resp); err != nil {
+		return nil, err
+	}
+	return []byte(resp.XrayJSON), nil
+}
+
+func ParseYAMLConfig(content []byte) (any, bool) {
+	var resp struct {
+		IsYAML bool `json:"is_yaml"`
+		JSON   any  `json:"json"`
+	}
+	if err := invokeJSON("parse_yaml", content, &resp); err != nil || !resp.IsYAML {
+		return nil, false
+	}
+	return resp.JSON, true
+}
+
+func ClashYAMLToSingboxJSON(content []byte) ([]byte, bool, error) {
+	var resp struct {
+		IsClash    bool   `json:"is_clash"`
+		SingboxB64 string `json:"singbox_b64"`
+		Error      string `json:"error"`
+	}
+	if err := invokeJSON("clash_to_singbox", content, &resp); err != nil {
+		return nil, false, err
+	}
+	if !resp.IsClash {
+		return nil, false, nil
+	}
+	if resp.Error != "" {
+		return nil, true, errors.New(resp.Error)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(resp.SingboxB64)
+	if err != nil {
+		return nil, true, err
+	}
+	return decoded, true, nil
+}
+
+// ============================================================================
+// Subsystem 2: Admin BG Service Control, Secrets, Elevation & h2c Client
+// ============================================================================
+
+func ServiceControl(action, executable, owner string) (int, string) {
+	var resp struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	err := invokeJSON("service_ctl", map[string]any{
+		"action":     action,
+		"executable": executable,
+		"owner":      owner,
+	}, &resp)
+	if err != nil {
+		return 3, fmt.Sprintf("Error: %v", err)
+	}
+	return resp.Code, resp.Message
+}
+
+func TryDispatchServiceCLI(args []string) (int, bool) {
+	var resp struct {
+		Handled bool `json:"handled"`
+		Code    int  `json:"code"`
+	}
+	if err := invokeJSON("service_cli", map[string]any{"args": args}, &resp); err != nil {
+		return 0, false
+	}
+	return resp.Code, resp.Handled
+}
+
+func EnsureControlSecret(owner string) (string, error) {
+	var resp struct {
+		Secret string `json:"secret"`
+	}
+	if err := invokeJSON("ensure_secret", map[string]any{"owner": owner}, &resp); err != nil {
+		return "", err
+	}
+	return resp.Secret, nil
+}
+
+func LoadControlSecret() (string, error) {
+	var resp struct {
+		Secret string `json:"secret"`
+	}
+	if err := invokeJSON("load_secret", nil, &resp); err != nil {
+		return "", err
+	}
+	return resp.Secret, nil
+}
+
+func WriteRunningBinaryStamp(buildID string) error {
+	return invokeJSON[struct{}]("write_stamp", map[string]any{"build_id": buildID}, nil)
+}
+
+func ReadBinaryStamp() (string, error) {
+	var resp struct {
+		BuildID string `json:"build_id"`
+	}
+	if err := invokeJSON("read_stamp", nil, &resp); err != nil {
+		return "", err
+	}
+	return resp.BuildID, nil
+}
+
+func SameBuild(expected string) (bool, error) {
+	var resp struct {
+		Same bool `json:"same"`
+	}
+	if err := invokeJSON("same_build", map[string]any{"expected": expected}, &resp); err != nil {
+		return false, err
+	}
+	return resp.Same, nil
+}
+
+func ConnectFromFile(path string) error {
+	return invokeJSON[struct{}]("connect_from_file", map[string]any{"path": path}, nil)
+}
+
+func DisconnectAdminBg() error {
+	return invokeJSON[struct{}]("disconnect_admin_bg", nil, nil)
+}
+
+type AdminBgStartParams struct {
+	ConfigContent          string
+	ConfigName             string
+	SettingsJSON           string
+	Resources              map[string][]byte
+	IPv6                   bool
+	ServerPort             int32
+	ServerUsername         string
+	ServerPassword         string
+	StrictRoute            bool
+	EndpointIndependentNat bool
+	Stack                  string
+	DisableMemoryLimit     bool
+	OwnerPID               int32
+	ProxyOnly              bool
+}
+
+func ActivateAdminBgService(p AdminBgStartParams) error {
+	resB64 := make(map[string]string, len(p.Resources))
+	for k, v := range p.Resources {
+		resB64[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	return invokeJSON[struct{}]("activate_admin_bg", map[string]any{
+		"config_content":           p.ConfigContent,
+		"config_name":              p.ConfigName,
+		"settings_json":            p.SettingsJSON,
+		"resources_b64":            resB64,
+		"ipv6":                     p.IPv6,
+		"server_port":              p.ServerPort,
+		"server_username":          p.ServerUsername,
+		"server_password":          p.ServerPassword,
+		"strict_route":             p.StrictRoute,
+		"endpoint_independent_nat": p.EndpointIndependentNat,
+		"stack":                    p.Stack,
+		"disable_memory_limit":     p.DisableMemoryLimit,
+		"owner_pid":                p.OwnerPID,
+		"proxy_only":               p.ProxyOnly,
+	}, nil)
+}
+
+func DeactivateAdminBgService() error {
+	return invokeJSON[struct{}]("deactivate_admin_bg", nil, nil)
+}
+
+func ExitAdminBgService() (bool, error) {
+	var resp struct {
+		Exited bool `json:"exited"`
+	}
+	if err := invokeJSON("exit_admin_bg", nil, &resp); err != nil {
+		return false, err
+	}
+	return resp.Exited, nil
+}
+
+func IsAdmin() bool {
+	var resp struct {
+		Admin bool `json:"admin"`
+	}
+	if err := invokeJSON("is_admin", nil, &resp); err != nil {
+		return false
+	}
+	return resp.Admin
+}
+
+func TunAllowed() bool {
+	var resp struct {
+		Allowed bool `json:"allowed"`
+	}
+	if err := invokeJSON("tun_allowed", nil, &resp); err != nil {
+		return false
+	}
+	return resp.Allowed
+}
+
+func ExecuteCmd(exe string, background bool, args ...string) (string, error) {
+	var resp struct {
+		Output string `json:"output"`
+	}
+	if args == nil {
+		args = []string{}
+	}
+	err := invokeJSON("execute_cmd", map[string]any{
+		"exe":        exe,
+		"background": background,
+		"args":       args,
+	}, &resp)
+	return resp.Output, err
+}
+
+// ============================================================================
+// Subsystem 3: Cloudflare WARP Provisioning & Endpoint Randomizer
+// ============================================================================
+
+type WarpWireguardData struct {
+	PrivateKey       string `json:"private-key,omitempty"`
+	LocalAddressIPv4 string `json:"local-address-ipv4,omitempty"`
+	LocalAddressIPv6 string `json:"local-address-ipv6,omitempty"`
+	PeerPublicKey    string `json:"peer-public-key,omitempty"`
+	ClientID         string `json:"client-id,omitempty"`
+}
+
+func GenerateWarpInfo(license, oldAccountID, oldAccessToken string) (accountID, accessToken, logStr string, cfg WarpWireguardData, err error) {
+	var resp struct {
+		AccountID   string            `json:"account_id"`
+		AccessToken string            `json:"access_token"`
+		Log         string            `json:"log"`
+		Config      WarpWireguardData `json:"config"`
+	}
+	err = invokeJSON("warp_info", map[string]any{
+		"license":          license,
+		"old_account_id":   oldAccountID,
+		"old_access_token": oldAccessToken,
+	}, &resp)
+	return resp.AccountID, resp.AccessToken, resp.Log, resp.Config, err
+}
+
+func GenerateWarpAccountJSON(licenseKey, accountID, accessToken string) (string, error) {
+	var resp struct {
+		JSON string `json:"json"`
+	}
+	err := invokeJSON("warp_account_json", map[string]any{
+		"license":      licenseKey,
+		"account_id":   accountID,
+		"access_token": accessToken,
+	}, &resp)
+	return resp.JSON, err
+}
+
+func GenerateWarpSingboxJSON(cfg WarpWireguardData, host string, port uint16, noise any) ([]byte, error) {
+	var resp struct {
+		JSON string `json:"json"`
+	}
+	err := invokeJSON("warp_singbox_json", map[string]any{
+		"config": cfg,
+		"host":   host,
+		"port":   port,
+		"noise":  noise,
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(resp.JSON), nil
+}
+
+func RandomWarpEndpoint(v4, v6 bool) (netip.AddrPort, error) {
+	var resp struct {
+		Addr string `json:"addr"`
+	}
+	if err := invokeJSON("warp_random_endpoint", map[string]any{"v4": v4, "v6": v6}, &resp); err != nil {
+		return netip.AddrPort{}, err
+	}
+	return netip.ParseAddrPort(resp.Addr)
+}
+
+// ============================================================================
+// Subsystem 4: Diagnostics Scrubbing & Zip Export
+// ============================================================================
+
+func SanitizeConfigJSON(content []byte) []byte {
+	var resp struct {
+		Valid   bool   `json:"valid"`
+		JSONB64 string `json:"json_b64"`
+	}
+	if err := invokeJSON("sanitize_config_json", content, &resp); err != nil || !resp.Valid {
+		return nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(resp.JSONB64)
+	if err != nil {
+		return nil
+	}
+	return decoded
+}
+
+type CrashReportEntry struct {
+	Name      string `json:"name"`
+	CrashedAt string `json:"crashed_at"`
+	Source    string `json:"source"`
+	IsCrash   bool   `json:"is_crash"`
+}
+
+func ListCrashReports(workingPath string, liveFiles []string) ([]CrashReportEntry, error) {
+	var resp struct {
+		Reports []CrashReportEntry `json:"reports"`
+	}
+	err := invokeJSON("list_crash_reports", map[string]any{
+		"working_path": workingPath,
+		"live_files":   liveFiles,
+	}, &resp)
+	return resp.Reports, err
+}
+
+func AppRelativePath(path string) string {
+	var resp struct {
+		Path string `json:"path"`
+	}
+	if err := invokeJSON("app_relative_path", []byte(path), &resp); err != nil {
+		return path
+	}
+	return resp.Path
+}
+
+func AddAppSummary(metadata map[string]any, appInfo []byte) {
+	if len(appInfo) == 0 {
+		return
+	}
+	var resp struct {
+		Metadata map[string]json.RawMessage `json:"metadata"`
+	}
+	err := invokeJSON("add_app_summary", map[string]any{
+		"metadata":     metadata,
+		"app_info_b64": base64.StdEncoding.EncodeToString(appInfo),
+	}, &resp)
+	if err != nil {
+		return
+	}
+	for k, v := range resp.Metadata {
+		if _, exists := metadata[k]; !exists {
+			metadata[k] = v
+		}
+	}
+}
+
+func ReportName(workingPath, stamp string, inline, copyOfLast bool) string {
+	var resp struct {
+		Name string `json:"name"`
+	}
+	if err := invokeJSON("report_name", map[string]any{
+		"working_path": workingPath,
+		"stamp":        stamp,
+		"inline":       inline,
+		"copy_of_last": copyOfLast,
+	}, &resp); err != nil {
+		return "hiddify-" + stamp + ".zip"
+	}
+	return resp.Name
+}
+
+type ExportDiagnosticsInput struct {
+	WorkingPath        string
+	TempPath           string
+	DestinationPath    string
+	Inline             bool
+	GenericFiles       map[string][]byte
+	ExtraFiles         map[string][]byte
+	Mode               string
+	OS                 string
+	Arch               string
+	CoreVersion        string
+	CoreCommit         string
+	GoVersion          string
+	CoreState          string
+	NetworkDiagnostics any
+	LiveCrashFiles     []string
+}
+
+func ExportDiagnostics(in ExportDiagnosticsInput) (string, bool, error) {
+	genericB64 := make(map[string]string, len(in.GenericFiles))
+	for k, v := range in.GenericFiles {
+		genericB64[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	extraB64 := make(map[string]string, len(in.ExtraFiles))
+	for k, v := range in.ExtraFiles {
+		extraB64[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	var resp struct {
+		Path      string `json:"path"`
+		Encrypted bool   `json:"encrypted"`
+	}
+	err := invokeJSON("export_diagnostics", map[string]any{
+		"working_path":        in.WorkingPath,
+		"temp_path":           in.TempPath,
+		"destination_path":    in.DestinationPath,
+		"inline":              in.Inline,
+		"generic_files_b64":   genericB64,
+		"extra_files_b64":     extraB64,
+		"mode":                in.Mode,
+		"os":                  in.OS,
+		"arch":                in.Arch,
+		"core_version":        in.CoreVersion,
+		"core_commit":         in.CoreCommit,
+		"go_version":          in.GoVersion,
+		"core_state":          in.CoreState,
+		"network_diagnostics": in.NetworkDiagnostics,
+		"live_crash_files":    in.LiveCrashFiles,
+	}, &resp)
+	return resp.Path, resp.Encrypted, err
+}
+
+func CreateSanitizedZipArchive(source, destination string) error {
+	return invokeJSON[struct{}]("create_zip_archive", map[string]any{
+		"source":      source,
+		"destination": destination,
+	}, nil)
+}

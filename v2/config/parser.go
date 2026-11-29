@@ -3,25 +3,18 @@ package config
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
 
+	"github.com/hiddify/hiddify-core/internal/rustbridge"
 	"github.com/hiddify/ray2sing/ray2sing"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/batch"
 	SJ "github.com/sagernet/sing/common/json"
-	"github.com/xmdhs/clash2singbox/convert"
-	clash2singmodel "github.com/xmdhs/clash2singbox/model"
-	"github.com/xmdhs/clash2singbox/model/clash"
-	"gopkg.in/yaml.v3"
 )
-
-//go:embed config.json.template
-var configByte []byte
 
 func ReadContent(ctx context.Context, opt *ReadOptions) ([]byte, error) {
 	if opt.Content == "" {
@@ -43,15 +36,13 @@ func ParseConfig(ctx context.Context, opt *ReadOptions, debug bool, configOpt *H
 }
 
 func ParseConfigBytes(ctx context.Context, opt *ReadOptions, debug bool, configOpt *HiddifyOptions, fullConfig bool) ([]byte, error) {
-
 	options, err := ParseConfig(ctx, opt, debug, configOpt, fullConfig)
 	if err != nil {
 		return nil, err
 	}
-
 	return options.MarshalJSONContext(ctx)
-
 }
+
 func parseConfigContent(ctx context.Context, content []byte, debug bool, configOpt *HiddifyOptions, fullConfig bool) (*option.Options, error) {
 	if configOpt == nil {
 		configOpt = DefaultHiddifyOptions()
@@ -62,8 +53,7 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 	var structured any
 	isStructured := json.NewDecoder(SJ.NewCommentFilter(bytes.NewReader(content))).Decode(&structured) == nil
 	if !isStructured {
-		var yamlValue any
-		if yaml.Unmarshal(content, &yamlValue) == nil && isYAMLConfig(yamlValue) {
+		if yamlValue, ok := rustbridge.ParseYAMLConfig(content); ok {
 			structured, isStructured = yamlValue, true
 		}
 	}
@@ -78,7 +68,7 @@ func parseConfigContent(ctx context.Context, content []byte, debug bool, configO
 	if options, isClash, err := parseClashContent(ctx, content, configOpt); isClash {
 		return options, err
 	}
-	if links, ok := xrayJSONShareLinks(structured); ok {
+	if links, ok := rustbridge.XrayJSONShareLinks(structured); ok {
 		fmt.Printf("Convert using xray json\n")
 		v2ray, err := ray2sing.Ray2SingboxOptions(ctx, links, configOpt.UseXrayCoreWhenPossible)
 		if err != nil {
@@ -98,23 +88,6 @@ func parseShareLinks(ctx context.Context, content []byte, configOpt *HiddifyOpti
 		return nil, fmt.Errorf("unable to determine config format")
 	}
 	return patchConfigOptions(ctx, v2ray, "V2rayParser", configOpt)
-}
-
-// isYAMLConfig reports YAML that can be a config: a map, or a list of maps. A WireGuard conf
-// starting with "[Interface]" is also a YAML list, of one string.
-func isYAMLConfig(value any) bool {
-	switch value := value.(type) {
-	case map[string]any:
-		return true
-	case []any:
-		for _, item := range value {
-			if _, ok := item.(map[string]any); !ok {
-				return false
-			}
-		}
-		return len(value) > 0
-	}
-	return false
 }
 
 // parseSingboxContent reads a decoded sing-box / hiddify-core config: a config, one outbound or a list of them.
@@ -171,104 +144,18 @@ func parseSingboxContent(ctx context.Context, structured any, configOpt *Hiddify
 	return patchConfigStr(ctx, newContent, "SingboxParser", configOpt)
 }
 
-// parseClashContent reads a Clash config; isClash is false when content has no Clash proxies.
+// parseClashContent reads a Clash config via hiddify-config-conv (Rust); isClash is false when content has no Clash proxies.
 func parseClashContent(ctx context.Context, content []byte, configOpt *HiddifyOptions) (options *option.Options, isClash bool, err error) {
-	clashObj := clash.Clash{}
-	if err := yaml.Unmarshal(content, &clashObj); err != nil || clashObj.Proxies == nil {
+	output, isClash, err := rustbridge.ClashYAMLToSingboxJSON(content)
+	if !isClash {
 		return nil, false, nil
 	}
 	fmt.Printf("Convert using clash\n")
-	if len(clashObj.Proxies) == 0 {
-		return nil, true, fmt.Errorf("[ClashParser] no outbounds found")
-	}
-	numberClashDuplicates(&clashObj)
-	converted, endpoints, err := convert.Clash2sing(clashObj, clash2singmodel.SINGLATEST)
 	if err != nil {
-		return nil, true, fmt.Errorf("[ClashParser] converting clash to sing-box error: %w", err)
-	}
-	output := configByte
-	output, err = convert.Patch(output, converted, endpoints, "", "", nil)
-	if err != nil {
-		return nil, true, fmt.Errorf("[ClashParser] patching clash config error: %w", err)
-	}
-	if output, err = addClashWireGuardFields(content, clashObj, output); err != nil {
-		return nil, true, fmt.Errorf("[ClashParser] %w", err)
+		return nil, true, err
 	}
 	options, err = patchConfigStr(ctx, output, "ClashParser", configOpt)
 	return options, true, err
-}
-
-// clashAmneziaFields are the keys of Clash.Meta's "amnezia-wg-option" that hiddify-core reads; the
-// AmneziaWG 1.5 drafts' j1–j3 and itime were replaced by i1–i5 and are not read.
-var clashAmneziaFields = map[string]bool{
-	"jc": true, "jmin": true, "jmax": true, "s1": true, "s2": true, "s3": true, "s4": true,
-	"h1": true, "h2": true, "h3": true, "h4": true, "i1": true, "i2": true, "i3": true, "i4": true, "i5": true,
-}
-
-// addClashWireGuardFields adds what clash2singbox drops from Clash WireGuard proxies to their
-// endpoints in output: "amnezia-wg-option", converted as sing-box-lx's values (see
-// ray2sing.MoveAmneziaWireGuardFields), and the single peer's "allowed-ips" and
-// "persistent-keepalive".
-func addClashWireGuardFields(content []byte, clashObj clash.Clash, output []byte) ([]byte, error) {
-	var raw struct {
-		Proxies []map[string]any `yaml:"proxies"`
-	}
-	if err := yaml.Unmarshal(content, &raw); err != nil {
-		return output, nil
-	}
-	options := map[string]map[string]any{} // endpoint tag → AmneziaWG values
-	peerFields := map[string]map[string]any{}
-	for i, proxy := range raw.Proxies {
-		if i >= len(clashObj.Proxies) || proxy["type"] != "wireguard" {
-			continue
-		}
-		name := clashObj.Proxies[i].Name
-		peerFields[name] = map[string]any{}
-		if allowed, ok := proxy["allowed-ips"].([]any); ok && proxy["peers"] == nil {
-			peerFields[name]["allowed_ips"] = allowed
-		}
-		if keepalive, ok := proxy["persistent-keepalive"]; ok {
-			peerFields[name]["persistent_keepalive_interval"] = keepalive
-		}
-		awg, ok := proxy["amnezia-wg-option"].(map[string]any)
-		if !ok {
-			continue
-		}
-		values := map[string]any{}
-		for key, value := range awg {
-			if clashAmneziaFields[key] {
-				values[key] = value
-			} else {
-				fmt.Printf("[ClashParser] %s: amnezia-wg-option %q is not supported\n", name, key)
-			}
-		}
-		options[name] = values
-	}
-	var config map[string]any
-	if err := json.Unmarshal(output, &config); err != nil {
-		return nil, err
-	}
-	endpoints, _ := config["endpoints"].([]any)
-	if len(endpoints) == 0 {
-		return output, nil
-	}
-	for _, item := range endpoints {
-		if endpoint, isObject := item.(map[string]any); isObject {
-			tag, _ := endpoint["tag"].(string)
-			for key, value := range options[tag] {
-				endpoint[key] = value
-			}
-			if peers, isList := endpoint["peers"].([]any); isList && len(peers) == 1 {
-				if peer, isObject := peers[0].(map[string]any); isObject {
-					for key, value := range peerFields[tag] {
-						peer[key] = value
-					}
-				}
-			}
-		}
-	}
-	config["endpoints"] = ray2sing.MoveAmneziaWireGuardFields(endpoints)
-	return json.Marshal(config)
 }
 
 // numberSingboxDuplicates numbers the repeated tags of sing-box outbounds and endpoints (see
@@ -309,45 +196,15 @@ func numberSingboxDuplicates(lists ...[]any) {
 	}
 }
 
-// numberClashDuplicates numbers the repeated names of Clash proxies and proxy groups (see
-// duplicateNames).
-func numberClashDuplicates(clashObj *clash.Clash) {
-	names := make([]string, 0, len(clashObj.Proxies)+len(clashObj.ProxyGroup))
-	for _, proxy := range clashObj.Proxies {
-		names = append(names, proxy.Name)
-	}
-	for _, group := range clashObj.ProxyGroup {
-		names = append(names, group.Name)
-	}
-	renamed, duplicates := numberDuplicates(names)
-	if !duplicates.has() {
-		return
-	}
-	for i := range clashObj.Proxies {
-		proxy := &clashObj.Proxies[i]
-		proxy.Name = renamed[i]
-		if proxy.DialerProxy != "" {
-			proxy.DialerProxy = duplicates.detour(i, proxy.DialerProxy)
-		}
-	}
-	for j := range clashObj.ProxyGroup {
-		i := len(clashObj.Proxies) + j
-		group := &clashObj.ProxyGroup[j]
-		group.Name = renamed[i]
-		group.Proxies = duplicates.members(i, group.Proxies)
-	}
-}
-
 func patchConfigStr(ctx context.Context, content []byte, name string, configOpt *HiddifyOptions) (*option.Options, error) {
 	options := option.Options{}
 	err := options.UnmarshalJSONContext(ctx, content)
-
 	if err != nil {
 		return nil, fmt.Errorf("[SingboxParser] unmarshal error: %w", err)
 	}
-
 	return patchConfigOptions(ctx, &options, name, configOpt)
 }
+
 func patchConfigOptions(ctx context.Context, options *option.Options, name string, configOpt *HiddifyOptions) (*option.Options, error) {
 	// dns outbounds were removed in sing-box 1.13; drop them instead of keeping invalid placeholders
 	options.Outbounds = slices.DeleteFunc(options.Outbounds, isDNSOutbound)
@@ -359,7 +216,6 @@ func patchConfigOptions(ctx context.Context, options *option.Options, name strin
 			if err != nil {
 				return nil, fmt.Errorf("[Warp] patch warp error: %w", err)
 			}
-			// options.Outbounds[i] = base
 			return &out, nil
 		})
 	}
@@ -370,8 +226,6 @@ func patchConfigOptions(ctx context.Context, options *option.Options, name strin
 			options.Endpoints[i] = *res[base.Tag].Value
 		}
 	}
-
-	// fmt.Printf("%s\n", content)
 	return validateResult(ctx, options, name)
 }
 

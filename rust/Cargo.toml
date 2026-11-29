@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hiddify-config-conv",
+    "crates/hiddify-service-ctl",
+    "crates/hiddify-warp",
+    "crates/hiddify-diagnostics",
+    "crates/hiddify-core-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

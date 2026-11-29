@@ -26,6 +26,8 @@ node_modules
 /cmd/launcher/target
 /cmd/internal/encryptconfig/target
 /cmd/internal/build_libcore/target
+/rust/target
+/rust/lib
 /build
 /archive/
 

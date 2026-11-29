@@ -3,7 +3,7 @@ package config
 import (
 	"net/netip"
 
-	"github.com/bepass-org/warp-plus/warp"
+	"github.com/hiddify/hiddify-core/internal/rustbridge"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -134,7 +134,7 @@ func warpBehindDetour(outbounds []option.Outbound, endpoints []option.Endpoint) 
 		if len(options.FallbackAddress) == 0 {
 			// an IPv4-only profile (auto4) falls back to another IPv4 address
 			ipv4Only := options.WARPConfig != nil && len(options.WARPConfig.Peers) > 0 && options.WARPConfig.Peers[0].Endpoint.V6 == ""
-			if fallback, err := warp.RandomWarpEndpoint(ipv4Only, !ipv4Only); err == nil {
+			if fallback, err := rustbridge.RandomWarpEndpoint(ipv4Only, !ipv4Only); err == nil {
 				options.FallbackAddress = badoption.Listable[netip.Addr]{fallback.Addr()}
 			}
 		}
@@ -159,7 +159,7 @@ func fitWireGuardInWireGuard(endpoints []option.Endpoint) {
 		if (first != nil && first.warp) || IsChainExtraSecurityTag(exit.tag) {
 			for _, address := range exit.address {
 				if addr, err := netip.ParseAddr(*address); err == nil && isWarpIPv6(addr.Unmap()) {
-					if endpoint, err := warp.RandomWarpEndpoint(true, false); err == nil {
+					if endpoint, err := rustbridge.RandomWarpEndpoint(true, false); err == nil {
 						*address = endpoint.Addr().String()
 						if exit.fallback != nil && len(exit.address) == 1 {
 							*exit.fallback = append(*exit.fallback, addr.Unmap())

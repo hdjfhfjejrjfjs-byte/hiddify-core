@@ -1,0 +1,27 @@
+[package]
+name = "hiddify-core-ffi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "hiddify_core_rs"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "hiddify-core-rs"
+path = "src/bin/hiddify-core-rs.rs"
+
+[[bin]]
+name = "hiddify-admin"
+path = "src/bin/hiddify-admin.rs"
+
+[dependencies]
+base64 = "0.22"
+hiddify-config-conv = { path = "../hiddify-config-conv" }
+hiddify-diagnostics = { path = "../hiddify-diagnostics" }
+hiddify-service-ctl = { path = "../hiddify-service-ctl" }
+hiddify-warp = { path = "../hiddify-warp" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
