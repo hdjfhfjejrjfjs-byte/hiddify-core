@@ -738,6 +738,43 @@ pub fn enumerate_host_interfaces() -> Result<Vec<HostInterface>, String> {
     Err("interface enumeration unsupported on this platform".to_string())
 }
 
+/// Parses `route -n get -inet 1.1.1.1` output and returns the interface name when the first
+/// `interface:` line names a `utun*` VPN interface, otherwise `""`.
+pub fn parse_routed_vpn_interface(route_output: &str) -> String {
+    for line in route_output.split('\n') {
+        if let Some(rest) = line.trim().strip_prefix("interface:") {
+            let name = rest.trim();
+            if name.starts_with("utun") {
+                return name.to_string();
+            }
+            return String::new();
+        }
+    }
+    String::new()
+}
+
+/// Returns the active macOS `utun*` default route interface for `1.1.1.1`, or `""` on non-macOS
+/// platforms or when no `utun` route is active (matching `adminbgservice.routedVPNInterface`).
+pub fn routed_vpn_interface() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "-inet", "1.1.1.1"])
+            .output()
+        else {
+            return String::new();
+        };
+        if !output.status.success() {
+            return String::new();
+        }
+        parse_routed_vpn_interface(&String::from_utf8_lossy(&output.stdout))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        String::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,6 +993,27 @@ mod tests {
         assert_eq!(summary[1].name, "en0");
         assert_eq!(summary[1].ipv4, 1);
         assert_eq!(summary[1].ipv6, 1);
+    }
+
+    #[test]
+    fn test_parse_routed_vpn_interface() {
+        let utun_out = "\
+   route to: 1.1.1.1
+destination: default
+       mask: default
+  interface: utun4
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        assert_eq!(parse_routed_vpn_interface(utun_out), "utun4");
+
+        let en0_out = "\
+   route to: 1.1.1.1
+  interface: en0
+  interface: utun9
+";
+        assert_eq!(parse_routed_vpn_interface(en0_out), "");
+        assert_eq!(parse_routed_vpn_interface("no interface line here"), "");
+        let _ = routed_vpn_interface();
     }
 
     #[test]

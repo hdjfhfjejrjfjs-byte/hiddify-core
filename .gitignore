@@ -17,6 +17,8 @@ node_modules
 *.db
 *.json
 **/*_test.go
+!/tests/
+!/tests/**
 
 # go-winres resource definitions for the Windows PE files (see make windows-winres)
 !/release/winres/*.json

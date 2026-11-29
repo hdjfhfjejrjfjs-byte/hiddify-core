@@ -27,6 +27,10 @@ New
 
 Fix
 ~~~
+- Consolidate remaining `adminbgservice` host/resource helpers
+  (`controlDataDir`, macOS `routedVPNInterface`, and `writeResources`) into
+  Rust (`hiddify-service-ctl`), and decouple Rust-bridge equivalence tests into
+  a dedicated top-level `tests/` directory. [hiddify]
 - Migrate host network interface probing (`GetLANIP`, `hostHasIPv4`, and
   non-sensitive diagnostic interface summaries) into Rust
   (`hiddify-service-ctl::host_net`), dropping the direct `github.com/wlynxg/anet`

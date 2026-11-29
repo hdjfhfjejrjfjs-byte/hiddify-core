@@ -7,16 +7,14 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/hiddify/hiddify-core/internal/rustbridge"
 	"github.com/hiddify/hiddify-core/v2/hcore/hprocess"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -197,30 +195,8 @@ func (s *hiddifyAdminBG) Reload(ctx context.Context, in *AdminBgStartRequest) (r
 	return &AdminBgResponse{Message: "OK"}, nil
 }
 
-var resourceNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-
 func writeResources(directory string, resources map[string][]byte) error {
-	if err := os.RemoveAll(directory); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return err
-	}
-	var total int
-	for name, bytes := range resources {
-		if !resourceNamePattern.MatchString(name) {
-			return fmt.Errorf("invalid saved VPN resource name")
-		}
-		total += len(bytes)
-		if total > 32*1024*1024 {
-			return fmt.Errorf("saved VPN resources exceed the 32 MB limit")
-		}
-		path := filepath.Join(directory, name)
-		if err := os.WriteFile(path, bytes, 0o600); err != nil {
-			return err
-		}
-	}
-	return nil
+	return rustbridge.WriteResources(directory, resources)
 }
 
 // watchPort stops the TUN bridge once the app's proxy stops answering.
@@ -407,26 +383,7 @@ func (s *hiddifyAdminBG) Exit(ctx context.Context, _ *hcommon.Empty) (*AdminBgRe
 }
 
 func routedVPNInterface() string {
-	if runtime.GOOS != "darwin" {
-		return ""
-	}
-	output, err := exec.Command("/sbin/route", "-n", "get", "-inet", "1.1.1.1").Output()
-	if err != nil {
-		return ""
-	}
-	return vpnInterface(string(output))
-}
-
-func vpnInterface(routeOutput string) string {
-	for _, line := range strings.Split(routeOutput, "\n") {
-		if name, found := strings.CutPrefix(strings.TrimSpace(line), "interface:"); found {
-			if name = strings.TrimSpace(name); strings.HasPrefix(name, "utun") {
-				return name
-			}
-			return ""
-		}
-	}
-	return ""
+	return rustbridge.RoutedVPNInterface()
 }
 
 func tunInterfaceName() string {

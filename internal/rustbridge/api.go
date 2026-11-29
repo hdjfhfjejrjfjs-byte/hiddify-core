@@ -526,6 +526,37 @@ func HostInterfacesSummary() []HostInterfaceSummary {
 	return resp.Interfaces
 }
 
+func ControlDataDir() string {
+	var resp struct {
+		Dir string `json:"dir"`
+	}
+	if err := invokeJSON("control_data_dir", nil, &resp); err != nil {
+		return ""
+	}
+	return resp.Dir
+}
+
+func RoutedVPNInterface() string {
+	var resp struct {
+		Interface string `json:"interface"`
+	}
+	if err := invokeJSON("routed_vpn_interface", nil, &resp); err != nil {
+		return ""
+	}
+	return resp.Interface
+}
+
+func WriteResources(directory string, resources map[string][]byte) error {
+	resB64 := make(map[string]string, len(resources))
+	for k, v := range resources {
+		resB64[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	return invokeJSON[struct{}]("write_resources", map[string]any{
+		"directory":     directory,
+		"resources_b64": resB64,
+	}, nil)
+}
+
 // ============================================================================
 // Subsystem 3: Cloudflare WARP Provisioning & Endpoint Randomizer
 // ============================================================================

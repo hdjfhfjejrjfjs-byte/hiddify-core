@@ -520,6 +520,42 @@ pub fn dispatch_op(op: &str, req: &[u8]) -> Vec<u8> {
             ok_json(json!({ "interfaces": interfaces }))
         }
 
+        "control_data_dir" => {
+            let dir = hiddify_service_ctl::control_data_dir();
+            ok_json(json!({ "dir": dir.to_string_lossy() }))
+        }
+
+        "routed_vpn_interface" => {
+            let iface = hiddify_service_ctl::routed_vpn_interface();
+            ok_json(json!({ "interface": iface }))
+        }
+
+        "write_resources" => {
+            #[derive(Deserialize)]
+            struct Req {
+                directory: String,
+                #[serde(default)]
+                resources_b64: BTreeMap<String, String>,
+            }
+            let parsed: Req = match serde_json::from_slice(req) {
+                Ok(r) => r,
+                Err(e) => return err_json(e.to_string()),
+            };
+            let mut resources = BTreeMap::new();
+            for (name, b64) in parsed.resources_b64 {
+                match B64_STD.decode(&b64) {
+                    Ok(bytes) => {
+                        resources.insert(name, bytes);
+                    }
+                    Err(e) => return err_json(format!("decode resource {name}: {e}")),
+                }
+            }
+            match hiddify_service_ctl::write_resources(Path::new(&parsed.directory), &resources) {
+                Ok(()) => ok_json(json!({})),
+                Err(e) => err_json(e),
+            }
+        }
+
         // --------------------------------------------------------------------
         // Subsystem 3: Cloudflare WARP Provisioning & Endpoint Randomizer
         // --------------------------------------------------------------------

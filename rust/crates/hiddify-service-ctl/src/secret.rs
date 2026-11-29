@@ -3,13 +3,85 @@
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const MIN_SECRET_LENGTH: usize = 32;
+pub const MAX_VPN_RESOURCES_BYTES: usize = 32 * 1024 * 1024;
 const CONTROL_SECRET_FILE: &str = "control.secret";
 const BUILD_STAMP_FILE: &str = "build.id";
+
+/// Validates a saved VPN resource filename against `^[A-Za-z0-9][A-Za-z0-9._-]*$`.
+pub fn is_valid_resource_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Replaces `directory` with a `0o700` directory and writes validated VPN resources (`0o600`),
+/// enforcing the 32 MB total size limit (matching `adminbgservice.writeResources`).
+pub fn write_resources(
+    directory: &Path,
+    resources: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(directory) {
+        let remove_res = if meta.is_dir() {
+            fs::remove_dir_all(directory)
+        } else {
+            fs::remove_file(directory)
+        };
+        if let Err(e) = remove_res {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.to_string());
+            }
+        }
+    }
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut total: usize = 0;
+    for (name, bytes) in resources {
+        if !is_valid_resource_name(name) {
+            return Err("invalid saved VPN resource name".to_string());
+        }
+        total = total.saturating_add(bytes.len());
+        if total > MAX_VPN_RESOURCES_BYTES {
+            return Err("saved VPN resources exceed the 32 MB limit".to_string());
+        }
+        let path = directory.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = fs::File::create(&path).map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
 
 pub fn control_data_dir() -> PathBuf {
     if let Ok(d) = env::var("HIDDIFY_ADMIN_BG_DATA") {

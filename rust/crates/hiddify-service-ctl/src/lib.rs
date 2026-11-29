@@ -16,16 +16,17 @@ pub use grpc_client::{
 };
 pub use host_net::{
     enumerate_host_interfaces, find_lan_ip, find_lan_ip_from, host_has_ipv4, host_has_ipv4_from,
-    host_interfaces_summary, parse_network_services, prepare_router_host, prepare_router_host_at,
-    proxy_points_at, restore_router_host, restore_router_host_at, restore_system_proxy_darwin,
-    split_host_port, summarize_host_interfaces, HostInterface, HostInterfaceSummary, HostLogEntry,
+    host_interfaces_summary, parse_network_services, parse_routed_vpn_interface,
+    prepare_router_host, prepare_router_host_at, proxy_points_at, restore_router_host,
+    restore_router_host_at, restore_system_proxy_darwin, routed_vpn_interface, split_host_port,
+    summarize_host_interfaces, HostInterface, HostInterfaceSummary, HostLogEntry,
     RouterHostPrepareResult,
 };
 pub use process::{process_alive, raise_priority};
 pub use secret::{
     build_stamp_path, control_data_dir, control_secret_path, ensure_control_secret, install_owner,
-    load_control_secret, read_binary_stamp, same_build, write_running_binary_stamp,
-    MIN_SECRET_LENGTH,
+    is_valid_resource_name, load_control_secret, read_binary_stamp, same_build, write_resources,
+    write_running_binary_stamp, MAX_VPN_RESOURCES_BYTES, MIN_SECRET_LENGTH,
 };
 pub use service::{control_service, data_directory_for, service_data_directory, ServiceState};
 
@@ -141,6 +142,47 @@ mod tests {
         assert!(!same_build("other").unwrap());
 
         std::env::remove_var("HIDDIFY_ADMIN_BG_DATA");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_write_resources_validation_and_limits() {
+        use std::collections::BTreeMap;
+
+        assert!(is_valid_resource_name("geoip.db"));
+        assert!(is_valid_resource_name("Rule_1-a.srs"));
+        assert!(!is_valid_resource_name(""));
+        assert!(!is_valid_resource_name(".hidden"));
+        assert!(!is_valid_resource_name("../escape"));
+        assert!(!is_valid_resource_name("sub/file"));
+        assert!(!is_valid_resource_name("bad name"));
+
+        let tmp = std::env::temp_dir().join(format!("hiddify-res-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("stale.dat"), b"old").unwrap();
+
+        let mut ok_res = BTreeMap::new();
+        ok_res.insert("cert.pem".to_string(), b"hello".to_vec());
+        write_resources(&tmp, &ok_res).expect("write valid resources");
+        assert!(!tmp.join("stale.dat").exists());
+        assert_eq!(std::fs::read(tmp.join("cert.pem")).unwrap(), b"hello");
+
+        let mut bad_name = BTreeMap::new();
+        bad_name.insert("../evil".to_string(), b"x".to_vec());
+        assert_eq!(
+            write_resources(&tmp, &bad_name).unwrap_err(),
+            "invalid saved VPN resource name"
+        );
+
+        let mut too_big = BTreeMap::new();
+        too_big.insert("a.bin".to_string(), vec![0u8; MAX_VPN_RESOURCES_BYTES]);
+        too_big.insert("b.bin".to_string(), vec![1u8]);
+        assert_eq!(
+            write_resources(&tmp, &too_big).unwrap_err(),
+            "saved VPN resources exceed the 32 MB limit"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
