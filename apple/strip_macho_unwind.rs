@@ -1,0 +1,137 @@
+//! Fast, zero-dependency, multi-threaded Mach-O static archive unwind stripper.
+//! Compiled directly with `rustc -O` in <0.2s without building workspace dependencies.
+
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process;
+use std::thread;
+
+fn strip_macho_unwind(path: &Path) -> Result<usize, String> {
+    let mut buf = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() < 8 || &buf[..8] != b"!<arch>\n" {
+        return Ok(0);
+    }
+    let len = buf.len();
+    let mut pos = 8usize;
+    let mut patched = 0usize;
+
+    while pos + 60 <= len {
+        let size_str = String::from_utf8_lossy(&buf[pos + 48..pos + 58]);
+        let Ok(member_size) = size_str.trim().parse::<usize>() else {
+            break;
+        };
+        let data_start = pos + 60;
+        let obj_end = data_start.saturating_add(member_size);
+        if obj_end > len {
+            break;
+        }
+        let name_field = String::from_utf8_lossy(&buf[pos..pos + 16]);
+        let mut obj_start = data_start;
+        if let Some(ext_len_str) = name_field.trim().strip_prefix("#1/") {
+            if let Ok(ext_len) = ext_len_str.parse::<usize>() {
+                obj_start = obj_start.saturating_add(ext_len);
+            }
+        }
+        if obj_start + 32 <= obj_end {
+            let magic = u32::from_le_bytes(buf[obj_start..obj_start + 4].try_into().unwrap());
+            let filetype =
+                u32::from_le_bytes(buf[obj_start + 12..obj_start + 16].try_into().unwrap());
+            let ncmds =
+                u32::from_le_bytes(buf[obj_start + 16..obj_start + 20].try_into().unwrap());
+            if magic == 0xfeed_facf && filetype == 1 {
+                let mut cmd_off = obj_start + 32;
+                for _ in 0..ncmds {
+                    if cmd_off + 8 > obj_end {
+                        break;
+                    }
+                    let cmd = u32::from_le_bytes(buf[cmd_off..cmd_off + 4].try_into().unwrap());
+                    let cmdsize =
+                        u32::from_le_bytes(buf[cmd_off + 4..cmd_off + 8].try_into().unwrap())
+                            as usize;
+                    if cmdsize < 8 || cmd_off + cmdsize > obj_end {
+                        break;
+                    }
+                    if cmd == 0x19 && cmd_off + 72 <= obj_end {
+                        let nsects = u32::from_le_bytes(
+                            buf[cmd_off + 64..cmd_off + 68].try_into().unwrap(),
+                        ) as usize;
+                        let mut sect_off = cmd_off + 72;
+                        for _ in 0..nsects {
+                            if sect_off + 80 > cmd_off + cmdsize {
+                                break;
+                            }
+                            let sectname = &buf[sect_off..sect_off + 16];
+                            let segname = &buf[sect_off + 16..sect_off + 32];
+                            let is_cu = segname.starts_with(b"__LD\0")
+                                && sectname.starts_with(b"__compact_unwind");
+                            let is_eh = segname.starts_with(b"__TEXT\0")
+                                && sectname.starts_with(b"__eh_frame\0");
+                            if is_cu || is_eh {
+                                let mut new_sect = [0u8; 16];
+                                let mut new_seg = [0u8; 16];
+                                let s_tag: &[u8] = if is_cu {
+                                    b"__debug_ruw"
+                                } else {
+                                    b"__debug_reh"
+                                };
+                                new_sect[..s_tag.len()].copy_from_slice(s_tag);
+                                new_seg[..7].copy_from_slice(b"__DWARF");
+                                buf[sect_off..sect_off + 16].copy_from_slice(&new_sect);
+                                buf[sect_off + 16..sect_off + 32].copy_from_slice(&new_seg);
+                                buf[sect_off + 60..sect_off + 64]
+                                    .copy_from_slice(&0u32.to_le_bytes());
+                                let flags = u32::from_le_bytes(
+                                    buf[sect_off + 64..sect_off + 68].try_into().unwrap(),
+                                ) | 0x0200_0000;
+                                buf[sect_off + 64..sect_off + 68]
+                                    .copy_from_slice(&flags.to_le_bytes());
+                                patched += 1;
+                            }
+                            sect_off += 80;
+                        }
+                    }
+                    cmd_off += cmdsize;
+                }
+            }
+        }
+        pos = obj_end + (obj_end % 2);
+    }
+
+    if patched > 0 {
+        fs::write(path, &buf).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok(patched)
+}
+
+fn main() {
+    let paths: Vec<String> = env::args().skip(1).collect();
+    if paths.is_empty() {
+        eprintln!("usage: strip-macho-unwind <archive.a> [...]");
+        process::exit(1);
+    }
+    let failed = thread::scope(|s| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|p| s.spawn(move || strip_macho_unwind(Path::new(p))))
+            .collect();
+        let mut any_err = false;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    eprintln!("strip-macho-unwind error: {e}");
+                    any_err = true;
+                }
+                Err(_) => {
+                    eprintln!("strip-macho-unwind worker panicked");
+                    any_err = true;
+                }
+            }
+        }
+        any_err
+    });
+    if failed {
+        process::exit(1);
+    }
+}

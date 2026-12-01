@@ -1,5 +1,8 @@
-//! Unified C-ABI (`libhiddify_core_rs.a`) and JSON dispatcher across all 4 Rust crates:
-//! `hiddify-config-conv`, `hiddify-service-ctl`, `hiddify-warp`, and `hiddify-diagnostics`.
+//! Unified C-ABI (`libhiddify_core_rs.a` / `hiddify-core.dylib` / `libhiddify-core.so` / `hiddify-core.dll`)
+//! exporting `desktop.h`, Apple framework C-ABI (`hiddify_apple_*`), and `hiddify_rs_call`.
+
+pub mod apple_ffi;
+pub mod desktop_ffi;
 
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;

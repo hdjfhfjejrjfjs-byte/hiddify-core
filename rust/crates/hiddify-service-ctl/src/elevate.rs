@@ -51,17 +51,34 @@ pub fn is_admin() -> bool {
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 pub fn is_admin() -> bool {
     extern "C" {
-        fn getuid() -> u32;
+        fn geteuid() -> u32;
     }
-    unsafe { getuid() == 0 }
+    unsafe { geteuid() == 0 }
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", not(target_os = "android")))))]
+#[cfg(target_os = "macos")]
+pub fn is_admin() -> bool {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_os = "android"))
+)))]
 pub fn is_admin() -> bool {
     false
 }
 
 #[cfg(target_os = "windows")]
+pub fn tun_allowed() -> bool {
+    is_admin()
+}
+
+#[cfg(target_os = "macos")]
 pub fn tun_allowed() -> bool {
     is_admin()
 }
@@ -85,7 +102,11 @@ pub fn tun_allowed() -> bool {
     false
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", not(target_os = "android")))))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_os = "android"))
+)))]
 pub fn tun_allowed() -> bool {
     false
 }

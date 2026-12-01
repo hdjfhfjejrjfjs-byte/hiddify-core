@@ -1,0 +1,53 @@
+[package]
+name = "hiddify-core-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Pure-Rust hiddify-core runtime, mTLS/h2c gRPC server, AdminBG daemon, Tunnel controller, and CLI"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+hiddify-config-conv = { path = "../hiddify-config-conv" }
+hiddify-diagnostics = { path = "../hiddify-diagnostics" }
+hiddify-net = { path = "../../../hiddify-sing-box/rust/crates/hiddify-net" }
+hiddify-service-ctl = { path = "../hiddify-service-ctl" }
+hiddify-warp = { path = "../hiddify-warp" }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http2", "service"] }
+libbox = { path = "../../../hiddify-sing-box/crates/libbox" }
+parking_lot = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
+sing-box = { path = "../../../hiddify-sing-box/crates/sing-box" }
+sing-box-common = { path = "../../../hiddify-sing-box/crates/sing-box-common" }
+sing-box-option = { path = "../../../hiddify-sing-box/crates/sing-box-option" }
+sing-box-route = { path = "../../../hiddify-sing-box/crates/sing-box-route" }
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost", "gzip"] }
+tower = "0.5"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "0.26"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+tonic-build = { version = "0.12", default-features = false, features = ["prost"] }
+
+[dev-dependencies]
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost", "gzip", "tls"] }

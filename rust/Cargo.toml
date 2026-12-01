@@ -5,6 +5,7 @@ members = [
     "crates/hiddify-service-ctl",
     "crates/hiddify-warp",
     "crates/hiddify-diagnostics",
+    "crates/hiddify-core-runtime",
     "crates/hiddify-core-ffi",
 ]
 
@@ -15,8 +16,12 @@ publish = false
 license = "GPL-3.0"
 
 [profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
+opt-level = 3
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = "debuginfo"
+
+[patch.crates-io]
+sysinfo = { path = "vendor/sysinfo" }
+nix = { path = "vendor/nix" }

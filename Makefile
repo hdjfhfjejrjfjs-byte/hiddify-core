@@ -1,462 +1,364 @@
-.ONESHELL:
+export COPYFILE_DISABLE := 1
+
 PRODUCT_NAME=hiddify-core
 BASENAME=$(PRODUCT_NAME)
 BINDIR=bin
 LIBNAME=$(PRODUCT_NAME)
 CLINAME=HiddifyCli
-# Windows' console launcher (cmd/launcher); HiddifyCli.exe in older cores
 WIN_CLINAME=HiddifyCore
 
+# Auto-detect logical CPU count for full multi-process / multi-threaded compilation.
+JOBS ?= $(shell sysctl -n hw.logicalcpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 8)
+
 BRANCH=$(shell git branch --show-current)
-VERSION=$(shell git describe --tags || echo "unknown version")
+VERSION=$(shell git describe --tags 2>/dev/null || echo "unknown version")
+HIDDIFY_VERSION ?= $(patsubst v%,%,$(VERSION))
 ifeq ($(OS),Windows_NT)
 Not available for Windows! use bash in WSL
 endif
-CRONET_GO_VERSION := $(shell cat hiddify-sing-box/.github/CRONET_GO_VERSION)
-# Build tags: single source of truth for every build, including CI (.github/workflows/build.yml
-# reads them with `make -s print-<VAR>`). Only add platform-specific tags in the *_ADD_TAGS vars.
+
+# Preserved feature tag variables for CI compatibility (`make -s print-<VAR>`).
 CORE_TAGS=with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_grpc,with_awg,tfogo_checklinkname0,with_conntrack
 PROTOCOL_TAGS=with_embedded_tor,with_openvpn,with_openconnect,with_masque,with_kcp,with_sudoku,with_bond,with_call,with_xdrive
-# Services in every build too. Left out on purpose: with_acme, with_cloudflared, with_tailcat,
-# with_usbip, with_tailscale, with_ccm and with_ocm.
 SERVICE_TAGS=with_v2ray_api
-# Naive (cronet) is part of every build unless disabled explicitly: `make NAIVE=0 <target>`
-# (targets with no cronet library, e.g. CLI for mips/s390x and purego variants).
 NAIVE ?= 1
 ifeq ($(NAIVE),0)
 NAIVE_TAGS=
 else
 NAIVE_TAGS=with_naive_outbound
 endif
-# tags(list...): joins tag lists with commas, skipping the empty ones.
 empty :=
 space := $(empty) $(empty)
 comma := ,
 tags = $(subst $(space),$(comma),$(strip $(1)))
 COMMON_TAGS=$(call tags,$(CORE_TAGS) $(PROTOCOL_TAGS) $(SERVICE_TAGS))
 TAGS=$(call tags,$(COMMON_TAGS) $(NAIVE_TAGS))
-# Standalone CLI binary (build-binary job).
 CLI_ADD_TAGS=with_dhcp
 CLI_TAGS=$(call tags,$(COMMON_TAGS) $(CLI_ADD_TAGS) $(NAIVE_TAGS))
-# OpenWrt SDK source build (platform/wrt/Makefile, checked against this by CI): no naive (cronet
-# is a native library) and the low-memory variant for routers.
 WRT_TAGS=$(call tags,$(COMMON_TAGS) with_dhcp with_low_memory)
-# No with_purego on Apple: it makes cronet dlopen a libcronet that iOS never ships ("cronet: library
-# not found", hiddify-app#2475). Without it cronet-go links its static lib/ios_* and lib/tvos_* archives.
 IOS_ADD_TAGS=with_dhcp,with_low_memory
 MACOS_ADD_TAGS=with_dhcp
 WINDOWS_ADD_TAGS=with_purego
-# Optional build-time secrets (GitHub Actions): HIDDIFY_SECRET_KEY (base64 AES-256 key) is embedded,
-# and PSIPHON_CONFIG (Psiphon config, JSON or base64) is embedded encrypted with it (config "hiddify").
-EMBED_LDFLAGS=
+TUNNEL_TAGS=$(call tags,$(TAGS) $(MACOS_ADD_TAGS))
+
+# Optional build-time secrets (GitHub Actions): HIDDIFY_SECRET_KEY and PSIPHON_CONFIG.
 ifneq ($(strip $(HIDDIFY_SECRET_KEY)),)
-EMBED_LDFLAGS+=-X github.com/sagernet/sing-box/hiddify/secret.Key=$(strip $(HIDDIFY_SECRET_KEY))
 ifneq ($(strip $(PSIPHON_CONFIG)),)
-PSIPHON_CONFIG_ENCRYPTED:=$(shell PATH="$$HOME/.cargo/bin:$$PATH" cargo run --quiet --release --manifest-path ./cmd/internal/encryptconfig/Cargo.toml)
+PSIPHON_CONFIG_ENCRYPTED:=$(shell PATH="$$HOME/.cargo/bin:$$PATH" CARGO_BUILD_JOBS=$(JOBS) cargo run --quiet --release --manifest-path ./cmd/internal/encryptconfig/Cargo.toml)
 ifeq ($(PSIPHON_CONFIG_ENCRYPTED),)
 $(error failed to encrypt PSIPHON_CONFIG)
 endif
-EMBED_LDFLAGS+=-X github.com/sagernet/sing-box/protocol/psiphon.embeddedHiddifyConfig=$(PSIPHON_CONFIG_ENCRYPTED)
 endif
 endif
-# DIAGNOSTICS_PUBLIC_KEY (GitHub Actions secret): the age public key (age1…) the sensitive part of
-# every diagnostics report is encrypted to (v2/hcore/diagnostics_key.go); unset, reports are in the clear.
+
+# Optional age public key for diagnostics encryption (age1…).
 ifneq ($(strip $(DIAGNOSTICS_PUBLIC_KEY)),)
 ifeq ($(filter age1%,$(strip $(DIAGNOSTICS_PUBLIC_KEY))),)
 $(error DIAGNOSTICS_PUBLIC_KEY is not an age public key (age1…))
 endif
-EMBED_LDFLAGS+=-X github.com/hiddify/hiddify-core/v2/hcore.diagnosticsPublicKey=$(strip $(DIAGNOSTICS_PUBLIC_KEY))
 endif
-# Per-build UUID so the app can match its downloaded core to the tunnel service (Go only; Dart never embeds it).
+
+# Deterministic per-content UUID (unless overridden) so Cargo incremental cache is preserved across targets
+# within a build while updating automatically whenever any source file in hiddify-core / hiddify-sing-box changes.
+HIDDIFY_COMMIT ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
 ifeq ($(strip $(HIDDIFY_BUILD_ID)),)
-HIDDIFY_BUILD_ID := $(shell (uuidgen 2>/dev/null || openssl rand -hex 16) | tr '[:upper:]' '[:lower:]' | tr -d '\n')
+HIDDIFY_BUILD_ID := $(shell (git rev-parse HEAD 2>/dev/null; git diff HEAD 2>/dev/null; git -C hiddify-sing-box rev-parse HEAD 2>/dev/null; git -C hiddify-sing-box diff HEAD 2>/dev/null; git -C hiddify-sing-box/replace/sing-tun diff HEAD 2>/dev/null; find rust/crates apple -type f 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 2>/dev/null) | shasum -a 256 | awk '{h=$$1; printf "%s-%s-4%s-8%s-%s", substr(h,1,8), substr(h,9,4), substr(h,14,3), substr(h,18,3), substr(h,21,12)}')
 endif
-EMBED_LDFLAGS+=-X github.com/hiddify/hiddify-core/v2/hcore/buildid.ID=$(strip $(HIDDIFY_BUILD_ID))
-# the commit, 7 characters as git abbreviates it, for the diagnostics report (constants.Commit)
-HIDDIFY_COMMIT ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null)
-EMBED_LDFLAGS+=-X github.com/hiddify/hiddify-core/v2/hcommon/constants.commit=$(strip $(HIDDIFY_COMMIT))
-LDFLAGS=-w -s -checklinkname=0 -buildid= $${CODE_VERSION} $(EMBED_LDFLAGS)
-GOBUILDLIB=CGO_ENABLED=1 go build -trimpath -ldflags="$(LDFLAGS)" -buildmode=c-shared
-GOBUILDSRV=CGO_ENABLED=1 go build -ldflags="$(LDFLAGS)" -trimpath -tags $(TAGS)
 
-# Windows PE files: keep the Go symbol table (no -s), drop only DWARF (-w).
-# Symbol-less, fully stripped Go PE files are a classic feature of ML/heuristic AV
-# verdicts (Webroot W32.Trojan.Gen, Bkav W32.Malware.*, DeepInstinct) on VirusTotal.
-# The size cost is a few percent; the app logic is unchanged.
-WINDOWS_LDFLAGS=-w -checklinkname=0 -buildid= $${CODE_VERSION} $(EMBED_LDFLAGS)
-GOBUILDLIB_WINDOWS=CGO_ENABLED=1 go build -trimpath -ldflags="$(WINDOWS_LDFLAGS)" -buildmode=c-shared
-GOBUILDSRV_WINDOWS=CGO_ENABLED=1 go build -ldflags="$(WINDOWS_LDFLAGS)" -trimpath -tags $(TAGS)
-
-# go-winres embeds VERSIONINFO (CompanyName/ProductName/...), the icon and an
-# application manifest into the Windows PE files. PE files without a version
-# resource are another strong "unknown dropper" signal for AV engines.
-GO_WINRES_VERSION=v0.3.3
-# "v3.2.1-5-gabcdef" -> "3.2.1.5"; anything unparsable -> "0.0.0.0"
 WIN_FILE_VERSION=$(shell printf '%s\n' "$(VERSION)" | sed -E 's/^v//; s/-([0-9]+)-g[0-9a-f]+.*$$/.\1/; s/[^0-9.].*$$//; s/\.+$$//' | awk -F. '{ printf "%d.%d.%d.%d", $$1, $$2, $$3, $$4 }')
 
-CRONET_DIR=./cronet
-.PHONY: protos
-protos:
-	go install github.com/pseudomuto/protoc-gen-doc/cmd/protoc-gen-doc@latest
-	# protoc --go_out=./ --go-grpc_out=./ --proto_path=hiddifyrpc hiddifyrpc/*.proto
-	# for f in $(shell find v2 -name "*.proto"); do \
-	# 	protoc --go_opt=paths=source_relative --go-grpc_opt=paths=source_relative --go_out=./ --go-grpc_out=./  $$f; \
-	# done
-	# for f in $(shell find extension -name "*.proto"); do \
-	# 	protoc --go_opt=paths=source_relative --go-grpc_opt=paths=source_relative --go_out=./ --go-grpc_out=./  $$f; \
-	# done
-	protoc --go_opt=paths=source_relative --go-grpc_opt=paths=source_relative --go_out=./ --go-grpc_out=./  $(shell find v2 -name "*.proto")
-	protoc --doc_out=./docs  --doc_opt=markdown,hiddifyrpc.md $(shell find v2 -name "*.proto")
-	# protoc --js_out=import_style=commonjs,binary:./extension/html/rpc/ --grpc-web_out=import_style=commonjs,mode=grpcwebtext:./extension/html/rpc/ $(shell find v2 -name "*.proto") $(shell find extension -name "*.proto")
-	# npx browserify extension/html/rpc/extension.js >extension/html/rpc.js
+RUST_BUILD_ENV = PATH="$$HOME/.cargo/bin:$$PATH" \
+	COPYFILE_DISABLE=1 \
+	CARGO_BUILD_JOBS="$(strip $(JOBS))" \
+	CMAKE_BUILD_PARALLEL_LEVEL="$(strip $(JOBS))" \
+	NUM_JOBS="$(strip $(JOBS))" \
+	HIDDIFY_BUILD_ID="$(strip $(HIDDIFY_BUILD_ID))" \
+	HIDDIFY_COMMIT="$(strip $(HIDDIFY_COMMIT))" \
+	HIDDIFY_VERSION="$(strip $(HIDDIFY_VERSION))" \
+	HIDDIFY_SECRET_KEY="$(strip $(HIDDIFY_SECRET_KEY))" \
+	PSIPHON_CONFIG_ENCRYPTED="$(strip $(PSIPHON_CONFIG_ENCRYPTED))" \
+	DIAGNOSTICS_PUBLIC_KEY="$(strip $(DIAGNOSTICS_PUBLIC_KEY))"
 
+STRIP_UNWIND_BIN = ./rust/target/strip-macho-unwind
 
-GOMOBILE_VERSION=v0.1.12
 IOS_TARGET ?= ios
 MACOS_TUNNEL_TARGET ?= macos
 
-.PHONY: lib_install
+ifeq ($(MACOS_TUNNEL_TARGET),macos/arm64)
+MACOS_TUNNEL_RUST_DEPS = rust-lib-darwin-arm64
+else ifeq ($(MACOS_TUNNEL_TARGET),macos/amd64)
+MACOS_TUNNEL_RUST_DEPS = rust-lib-darwin-amd64
+else
+MACOS_TUNNEL_RUST_DEPS = rust-lib-darwin-universal
+endif
+
+ifeq ($(findstring iossimulator,$(IOS_TARGET)),)
+IOS_RUST_DEPS = rust-lib-ios-device
+else
+IOS_RUST_DEPS = rust-lib-ios
+endif
+
+.PHONY: lib_install headers protos webui prepare clean release
 lib_install:
-	@export PATH="$$(go env GOPATH)/bin:$$PATH"; \
-	command -v gomobile >/dev/null 2>&1 || go install -v github.com/sagernet/gomobile/cmd/gomobile@$(GOMOBILE_VERSION); \
-	command -v gobind >/dev/null 2>&1 || go install -v github.com/sagernet/gomobile/cmd/gobind@$(GOMOBILE_VERSION)
+	@true
+
+prepare:
+	@true
 
 headers:
-	go build -buildmode=c-archive -o $(BINDIR)/ ./platform/desktop2
-
-android: lib_install rust-lib-android
-	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" CGO_LDFLAGS="-O2 -g -s -w -Wl,-z,max-page-size=16384" gomobile bind -v -androidapi=21 -javapkg=com.hiddify.core -libname=hiddify-core -tags=$(TAGS) -trimpath -ldflags="$(LDFLAGS)" -target=android -gcflags "all=-N -l" -o $(BINDIR)/$(LIBNAME).aar github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
-
-ios-full: lib_install rust-lib-ios-full rust-lib-darwin-amd64 rust-lib-darwin-arm64
-	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target ios,iossimulator,tvos,tvossimulator,macos -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/$(PRODUCT_NAME).xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile 
-	mv $(BINDIR)/$(PRODUCT_NAME).xcframework $(BINDIR)/$(LIBNAME).xcframework 
-	cp HiddifyCore.podspec $(BINDIR)/$(LIBNAME).xcframework/
-
-ios: lib_install rust-lib-ios
-	rm -rf build
 	mkdir -p $(BINDIR)
-	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(IOS_TARGET) -libname=hiddify-core -tags=$(TAGS),$(IOS_ADD_TAGS) -trimpath -ldflags="$(LDFLAGS)" -o $(BINDIR)/HiddifyCore.xcframework github.com/sagernet/sing-box/experimental/libbox ./platform/mobile
-	cp Info.plist $(BINDIR)/HiddifyCore.xcframework/
+	cp -f ./apple/desktop.h $(BINDIR)/desktop.h
 
+protos:
+	protoc --doc_out=./docs --doc_opt=markdown,hiddifyrpc.md $(shell find v2 -name "*.proto")
 
 webui:
-	curl -L -o webui.zip  https://github.com/hiddify/Yacd-meta/archive/gh-pages.zip 
-	unzip -d ./ -q webui.zip
-	rm webui.zip
-	rm -rf bin/webui
+	curl -L -o webui.zip https://github.com/hiddify/Yacd-meta/archive/gh-pages.zip && \
+	unzip -d ./ -q webui.zip && \
+	rm -f webui.zip && \
+	rm -rf bin/webui && \
 	mv Yacd-meta-gh-pages bin/webui
 
-.PHONY: build
-# Generates rsrc_windows_amd64.syso next to the Windows main packages. Go links
-# .syso files automatically (only for GOOS=windows GOARCH=amd64 thanks to the suffix).
-.PHONY: windows-winres
-windows-winres:
-	go install github.com/tc-hib/go-winres@$(GO_WINRES_VERSION)
-	rm -f ./platform/desktop/rsrc_windows_*.syso ./cmd/launcher/*_windows_*.syso
-	echo "Windows PE file version: $(WIN_FILE_VERSION) (from $(VERSION))"
-	$$(go env GOPATH)/bin/go-winres make --in ./release/winres/core.json --out ./platform/desktop/rsrc --arch amd64 --file-version "$(WIN_FILE_VERSION)" --product-version "$(WIN_FILE_VERSION)"
-	$$(go env GOPATH)/bin/go-winres make --in ./release/winres/cli.json --out ./cmd/launcher/cli --arch amd64 --file-version "$(WIN_FILE_VERSION)" --product-version "$(WIN_FILE_VERSION)"
-	$$(go env GOPATH)/bin/go-winres make --in ./release/winres/admin.json --out ./cmd/launcher/admin --arch amd64 --file-version "$(WIN_FILE_VERSION)" --product-version "$(WIN_FILE_VERSION)"
-	$$(go env GOPATH)/bin/go-winres make --in ./release/winres/corelauncher.json --out ./cmd/launcher/core --arch amd64 --file-version "$(WIN_FILE_VERSION)" --product-version "$(WIN_FILE_VERSION)"
-	ls -la ./platform/desktop/rsrc_windows_amd64.syso ./cmd/launcher/cli_windows_amd64.syso ./cmd/launcher/admin_windows_amd64.syso ./cmd/launcher/core_windows_amd64.syso
+# ==============================================================================
+# Apple XCFramework & Desktop Builders (Pure Rust + Parallel Multi-Core)
+# ==============================================================================
+.PHONY: ios ios-full macos-tunnel macos macos-lite macos-amd64 macos-arm64
 
-windows-amd64: prepare windows-winres rust-lib-windows-amd64
-	rm -rf $(BINDIR)/*
-	$(MAKE) BINDIR=$(BINDIR) fetch-libcronet-windows_amd64.dll
-	env GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc  $(GOBUILDLIB_WINDOWS) -tags $(TAGS),$(WINDOWS_ADD_TAGS)   -o $(BINDIR)/$(LIBNAME).dll ./platform/desktop
-	echo "core built, now building cli" 
-	ls -R $(BINDIR)/
-	# The launchers are one minimal #![no_std] Rust crate (cmd/launcher) built for CLI/Engine;
-	# HiddifyAdmin.exe runs service install/uninstall/start/stop in pure Rust without hiddify-core.dll.
-	export PATH="$$HOME/.cargo/bin:$$PATH"
-	command -v rustup >/dev/null 2>&1 && rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true
-	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
-	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/cli_windows_amd64.syso" \
-		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --target x86_64-pc-windows-gnu
-	cp ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/$(WIN_CLINAME).exe
-	# HiddifyAdmin.exe: GUI subsystem, requireAdministrator manifest and the app icon; pure-Rust
-	# service lifecycle dispatcher (lazily loads hiddify-core.dll only if invoked by SCM for `run`).
-	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/admin_windows_amd64.syso" \
-		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-admin --target x86_64-pc-windows-gnu
-	cp ./rust/target/x86_64-pc-windows-gnu/release/hiddify-admin.exe $(BINDIR)/HiddifyAdmin.exe
-	# HiddifyCoreEngine.exe: the proxy engine's process, GUI subsystem (no console window), shown as
-	# Hiddify Core Engine with the core icon.
-	rm -rf $(BINDIR)/core
-	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
-	HIDDIFY_WINRES_SYSO="$$(pwd)/cmd/launcher/core_windows_amd64.syso" \
-		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --features gui --target x86_64-pc-windows-gnu
-	cp ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/HiddifyCoreEngine.exe
-	if [ ! -f $(BINDIR)/$(LIBNAME).dll -o ! -f $(BINDIR)/$(WIN_CLINAME).exe -o ! -f $(BINDIR)/HiddifyAdmin.exe -o ! -f $(BINDIR)/HiddifyCoreEngine.exe -o ! -f $(BINDIR)/libcronet.dll ]; then \
-		echo "Error: $(LIBNAME).dll, $(WIN_CLINAME).exe, HiddifyAdmin.exe, HiddifyCoreEngine.exe or libcronet.dll missing"; \
-		exit 1; \
-	fi
+ios: $(IOS_RUST_DEPS)
+	chmod +x ./apple/build_xcframework.sh && \
+	./apple/build_xcframework.sh ios "$(IOS_TARGET)" "$(BINDIR)/HiddifyCore.xcframework"
 
-# 	make webui
-	
+ios-full:
+	$(MAKE) ios IOS_TARGET=ios,iossimulator IOS_SIM_X86_64=1 && \
+	(cp -f HiddifyCore.podspec $(BINDIR)/HiddifyCore.xcframework/ 2>/dev/null || true)
 
+macos-amd64: rust-lib-darwin-amd64
+	mkdir -p $(BINDIR) && \
+	cp -f ./rust/target/x86_64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-amd64.dylib && \
+	chmod 0755 $(BINDIR)/$(LIBNAME)-amd64.dylib && \
+	install_name_tool -id "@rpath/$(LIBNAME).dylib" $(BINDIR)/$(LIBNAME)-amd64.dylib && \
+	cp -f ./apple/desktop.h $(BINDIR)/$(LIBNAME)-amd64.h && \
+	cp -f ./apple/desktop.h $(BINDIR)/desktop.h
 
+macos-arm64: rust-lib-darwin-arm64
+	mkdir -p $(BINDIR) && \
+	cp -f ./rust/target/aarch64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib && \
+	chmod 0755 $(BINDIR)/$(LIBNAME)-arm64.dylib && \
+	install_name_tool -id "@rpath/$(LIBNAME).dylib" $(BINDIR)/$(LIBNAME)-arm64.dylib && \
+	cp -f ./apple/desktop.h $(BINDIR)/$(LIBNAME)-arm64.h && \
+	cp -f ./apple/desktop.h $(BINDIR)/desktop.h
 
-# Prebuilt libcronet from cronet-go's lib/<os>_<arch>/ (same as upstream sing-box CI).
-# Usage: make fetch-libcronet-windows_amd64.dll
-fetch-libcronet-%:
-	rm -rf $(BINDIR)/.cronet-go-lib
-	git init -q $(BINDIR)/.cronet-go-lib
-	git -C $(BINDIR)/.cronet-go-lib remote add origin https://github.com/sagernet/cronet-go.git
-	git -C $(BINDIR)/.cronet-go-lib sparse-checkout set --no-cone "/lib/$(basename $*)/libcronet$(suffix $*)"
-	git -C $(BINDIR)/.cronet-go-lib fetch -q --depth=1 --filter=blob:none origin $(CRONET_GO_VERSION)
-	git -C $(BINDIR)/.cronet-go-lib checkout -q FETCH_HEAD
-	cp $(BINDIR)/.cronet-go-lib/lib/$(basename $*)/libcronet$(suffix $*) $(BINDIR)/
-	rm -rf $(BINDIR)/.cronet-go-lib
+macos-tunnel: $(MACOS_TUNNEL_RUST_DEPS)
+	chmod +x ./apple/build_xcframework.sh && \
+	./apple/build_xcframework.sh macos-tunnel "$(MACOS_TUNNEL_TARGET)" "$(BINDIR)/HiddifyTunnelCore.xcframework"
 
-cronet-%:
-	$(MAKE) ARCH=$* build-cronet
+macos: rust-lib-darwin-universal
+	mkdir -p $(BINDIR) && \
+	cp -f ./rust/target/x86_64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-amd64.dylib && \
+	cp -f ./rust/target/aarch64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib && \
+	lipo -create $(BINDIR)/$(LIBNAME)-amd64.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib -output $(BINDIR)/$(LIBNAME).dylib && \
+	chmod 0755 $(BINDIR)/$(LIBNAME).dylib && \
+	install_name_tool -id "@rpath/$(LIBNAME).dylib" $(BINDIR)/$(LIBNAME).dylib && \
+	cp -f $(BINDIR)/$(LIBNAME).dylib ./$(LIBNAME).dylib && \
+	cp -f ./apple/desktop.h $(BINDIR)/desktop.h && \
+	chmod +x ./apple/build_xcframework.sh && \
+	./apple/build_xcframework.sh macos-tunnel "macos" "$(BINDIR)/HiddifyTunnelCore.xcframework" && \
+	test -d $(BINDIR)/HiddifyTunnelCore.xcframework
 
-build-cronet:
-# 	rm -rf $(CRONET_DIR)
-	git init $(CRONET_DIR) || echo "dir exist"
-	cd $(CRONET_DIR) && \
-	git remote add origin https://github.com/sagernet/cronet-go.git ||echo "remote exist"; \
-	git fetch --depth=1 origin $(CRONET_GO_VERSION) && \
-	git checkout FETCH_HEAD && \
-	git submodule update --init --recursive --depth=1 && \
-	if [ "$${VARIANT}" = "musl" ]; then \
-		go run ./cmd/build-naive --target=linux/$(ARCH) --libc=musl download-toolchain && \
-		go run ./cmd/build-naive --target=linux/$(ARCH) --libc=musl env > cronet.env; \
+macos-lite:
+	mkdir -p $(BINDIR) && \
+	arch=$$(uname -m); \
+	if [ "$$arch" = "arm64" ]; then \
+		$(MAKE) macos-arm64 && \
+		cp -f $(BINDIR)/$(LIBNAME)-arm64.dylib $(BINDIR)/$(LIBNAME).dylib; \
+	elif [ "$$arch" = "x86_64" ]; then \
+		$(MAKE) macos-amd64 && \
+		cp -f $(BINDIR)/$(LIBNAME)-amd64.dylib $(BINDIR)/$(LIBNAME).dylib; \
 	else \
-		go run ./cmd/build-naive --target=linux/$(ARCH) download-toolchain && \
-		go run ./cmd/build-naive --target=linux/$(ARCH) env > cronet.env; \
-	fi
+		echo "unsupported macOS arch: $$arch" >&2; exit 1; \
+	fi && \
+	cp -f ./apple/desktop.h $(BINDIR)/desktop.h && \
+	cp -f $(BINDIR)/$(LIBNAME).dylib ./$(LIBNAME).dylib
 
-################################
-# Generic Linux Builder
-################################
+# ==============================================================================
+# Windows & Linux Desktop Builders (Pure Rust + Multi-Core)
+# ==============================================================================
+.PHONY: windows-amd64 build-linux
+
+windows-amd64: rust-lib-windows-amd64
+	set -euo pipefail && \
+	rm -rf $(BINDIR)/* && \
+	mkdir -p $(BINDIR) && \
+	if [ -f ./rust/target/x86_64-pc-windows-gnu/release/hiddify_core_rs.dll ]; then \
+		cp -f ./rust/target/x86_64-pc-windows-gnu/release/hiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
+	else \
+		cp -f ./rust/target/x86_64-pc-windows-gnu/release/libhiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
+	fi && \
+	cp -f ./apple/desktop.h $(BINDIR)/desktop.h && \
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	(command -v rustup >/dev/null 2>&1 && rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true) && \
+	env $(RUST_BUILD_ENV) \
+		HIDDIFY_WINRES_SYSO="$$( [ -f ./cmd/launcher/admin_windows_amd64.syso ] && printf '%s' "$$(pwd)/cmd/launcher/admin_windows_amd64.syso" )" \
+		cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-admin --target x86_64-pc-windows-gnu && \
+	cp -f ./rust/target/x86_64-pc-windows-gnu/release/hiddify-admin.exe $(BINDIR)/HiddifyAdmin.exe && \
+	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
+	HIDDIFY_WINRES_SYSO="$$( [ -f ./cmd/launcher/cli_windows_amd64.syso ] && printf '%s' "$$(pwd)/cmd/launcher/cli_windows_amd64.syso" )" \
+		cargo build -j $(JOBS) --manifest-path ./cmd/launcher/Cargo.toml --release --target x86_64-pc-windows-gnu && \
+	cp -f ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/$(WIN_CLINAME).exe && \
+	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
+	HIDDIFY_WINRES_SYSO="$$( [ -f ./cmd/launcher/core_windows_amd64.syso ] && printf '%s' "$$(pwd)/cmd/launcher/core_windows_amd64.syso" )" \
+		cargo build -j $(JOBS) --manifest-path ./cmd/launcher/Cargo.toml --release --features gui --target x86_64-pc-windows-gnu && \
+	cp -f ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/HiddifyCoreEngine.exe
+
 linux-%:
 	$(MAKE) ARCH=$* build-linux
 
-define load_cronet_env
-set -a; \
-while IFS= read -r line; do \
-    key=$${line%%=*}; \
-    value=$${line#*=}; \
-    export "$$key=$$value"; \
-	echo "$$key=$$value"; \
-done < $(CRONET_DIR)/cronet.env; \
-set +a;
-endef
-
-build-linux: prepare
-	mkdir -p $(BINDIR)/lib
-
-	$(load_cronet_env)
-	export PATH="$$HOME/.cargo/bin:$$PATH"; \
+build-linux:
+	set -euo pipefail && \
+	mkdir -p $(BINDIR)/lib && \
 	case "$(ARCH)-$${VARIANT:-glibc}" in \
-		amd64-musl) RUST_TARGET=x86_64-unknown-linux-musl; RUST_LIB_SUB=linux_amd64_musl ;; \
-		arm64-musl) RUST_TARGET=aarch64-unknown-linux-musl; RUST_LIB_SUB=linux_arm64_musl ;; \
-		arm64-*)    RUST_TARGET=aarch64-unknown-linux-gnu;  RUST_LIB_SUB=linux_arm64 ;; \
-		*)          RUST_TARGET=x86_64-unknown-linux-gnu;   RUST_LIB_SUB=linux_amd64 ;; \
-	esac; \
-	command -v rustup >/dev/null 2>&1 && rustup target add "$$RUST_TARGET" >/dev/null 2>&1 || true; \
-	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$RUST_TARGET"; \
-	mkdir -p ./rust/lib/"$$RUST_LIB_SUB"; \
-	cp ./rust/target/"$$RUST_TARGET"/release/libhiddify_core_rs.a ./rust/lib/"$$RUST_LIB_SUB"/libhiddify_core_rs.a
-	FINAL_TAGS=$(TAGS); \
-	if [ "$${VARIANT}" = "musl" ]; then \
-		FINAL_TAGS=$${FINAL_TAGS},with_musl; \
-	elif [ "$${VARIANT}" = "purego" ]; then \
-		FINAL_TAGS="$${FINAL_TAGS},with_purego"; \
-	fi; \
-	echo "FinalTags: $$FINAL_TAGS"; \
-	GOOS=linux GOARCH=$(ARCH) $(GOBUILDLIB) -tags $${FINAL_TAGS} -o $(BINDIR)/lib/$(LIBNAME).so ./platform/desktop ;\
-	
-	echo "Core library built, now building #![no_std] Rust CLI launcher linking to core library"
-	# Linked by name, not as ./lib/...: a path in DT_NEEDED is resolved against the working directory,
-	# so the CLI failed to start anywhere but its own folder (the root VPN service runs it from its data
-	# directory). By name, the $$ORIGIN/lib runpath finds the library wherever it is started.
-	export PATH="$$HOME/.cargo/bin:$$PATH"; \
-	case "$(ARCH)-$${VARIANT:-glibc}" in \
-		amd64-musl) RUST_TARGET=x86_64-unknown-linux-musl; RUST_ENV_TRIPLE=X86_64_UNKNOWN_LINUX_MUSL ;; \
-		arm64-musl) RUST_TARGET=aarch64-unknown-linux-musl; RUST_ENV_TRIPLE=AARCH64_UNKNOWN_LINUX_MUSL ;; \
-		arm64-*)    RUST_TARGET=aarch64-unknown-linux-gnu;  RUST_ENV_TRIPLE=AARCH64_UNKNOWN_LINUX_GNU ;; \
-		*)          RUST_TARGET=x86_64-unknown-linux-gnu;   RUST_ENV_TRIPLE=X86_64_UNKNOWN_LINUX_GNU ;; \
-	esac; \
-	command -v rustup >/dev/null 2>&1 && rustup target add "$$RUST_TARGET" >/dev/null 2>&1 || true; \
-	printf '#!/bin/sh\nexec %s %s "$$@"\n' "$${CC:-cc}" "$${CGO_LDFLAGS:-}" > $(BINDIR)/.cc-linker.sh; \
-	chmod +x $(BINDIR)/.cc-linker.sh; \
+		amd64-musl) RUST_TARGET=x86_64-unknown-linux-musl; RUST_LIB_SUB=linux_amd64_musl; RUST_ENV_TRIPLE=X86_64_UNKNOWN_LINUX_MUSL ;; \
+		arm64-musl) RUST_TARGET=aarch64-unknown-linux-musl; RUST_LIB_SUB=linux_arm64_musl; RUST_ENV_TRIPLE=AARCH64_UNKNOWN_LINUX_MUSL ;; \
+		arm64-*)    RUST_TARGET=aarch64-unknown-linux-gnu;  RUST_LIB_SUB=linux_arm64;      RUST_ENV_TRIPLE=AARCH64_UNKNOWN_LINUX_GNU ;; \
+		*)          RUST_TARGET=x86_64-unknown-linux-gnu;   RUST_LIB_SUB=linux_amd64;      RUST_ENV_TRIPLE=X86_64_UNKNOWN_LINUX_GNU ;; \
+	esac && \
+	export PATH="$$HOME/.cargo/bin:$$PATH" && \
+	(command -v rustup >/dev/null 2>&1 && rustup target add "$$RUST_TARGET" >/dev/null 2>&1 || true) && \
+	env $(RUST_BUILD_ENV) \
+		RUSTFLAGS="$${RUSTFLAGS:-} -C link-arg=-Wl,-soname,$(LIBNAME).so" \
+		cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$RUST_TARGET" && \
+	mkdir -p ./rust/lib/"$$RUST_LIB_SUB" && \
+	cp -f ./rust/target/"$$RUST_TARGET"/release/libhiddify_core_rs.a ./rust/lib/"$$RUST_LIB_SUB"/libhiddify_core_rs.a && \
+	cp -f ./rust/target/"$$RUST_TARGET"/release/libhiddify_core_rs.so $(BINDIR)/lib/$(LIBNAME).so && \
+	cp -f ./apple/desktop.h $(BINDIR)/desktop.h && \
+	printf '#!/bin/sh\nexec %s %s "$$@"\n' "$${CC:-cc}" "$${CGO_LDFLAGS:-}" > $(BINDIR)/.cc-linker.sh && \
+	chmod +x $(BINDIR)/.cc-linker.sh && \
 	env "CARGO_TARGET_$${RUST_ENV_TRIPLE}_LINKER=$$(cd $(BINDIR) && pwd)/.cc-linker.sh" \
 		HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR)/lib && pwd)" \
-		cargo build --manifest-path ./cmd/launcher/Cargo.toml --release --target "$$RUST_TARGET"; \
-	rm -f $(BINDIR)/.cc-linker.sh; \
-	cp ./cmd/launcher/target/"$$RUST_TARGET"/release/hiddify-launcher $(BINDIR)/$(CLINAME)
+		cargo build -j $(JOBS) --manifest-path ./cmd/launcher/Cargo.toml --release --target "$$RUST_TARGET" && \
+	rm -f $(BINDIR)/.cc-linker.sh && \
+	cp -f ./cmd/launcher/target/"$$RUST_TARGET"/release/hiddify-launcher $(BINDIR)/$(CLINAME) && \
 	chmod +x $(BINDIR)/$(CLINAME)
-	if [ ! -f $(BINDIR)/lib/$(LIBNAME).so -o ! -f $(BINDIR)/$(CLINAME) ]; then \
-		echo "Error: $(LIBNAME).so or $(CLINAME) not built"; \
-		ls -R $(BINDIR); \
-		exit 1; \
+
+# ==============================================================================
+# Underlying Parallel Rust Compilation Rules
+# ==============================================================================
+.PHONY: strip-unwind-tool rust-libs-multi rust-lib-host rust-lib-darwin-amd64 rust-lib-darwin-arm64 rust-lib-darwin-universal rust-lib-ios-device rust-lib-ios rust-lib-ios-full rust-lib-android rust-lib-windows-amd64 cli
+
+$(STRIP_UNWIND_BIN): ./apple/strip_macho_unwind.rs
+	@mkdir -p ./rust/target && \
+	PATH="$$HOME/.cargo/bin:$$PATH" rustc --edition=2021 -O -C codegen-units=1 ./apple/strip_macho_unwind.rs -o $(STRIP_UNWIND_BIN)
+
+strip-unwind-tool: $(STRIP_UNWIND_BIN)
+
+# Unified multi-target Cargo DAG builder: compiles multiple target triples in ONE `cargo build -j $(JOBS)`
+# pass so host build scripts & proc-macros compile once and all CPU cores stay 100% saturated.
+# Usage: make rust-libs-multi RUST_TARGETS="aarch64-apple-darwin aarch64-apple-ios"
+rust-libs-multi: $(STRIP_UNWIND_BIN)
+	@set -euo pipefail; \
+	export PATH="$$HOME/.cargo/bin:$$PATH"; \
+	targets="$(strip $(RUST_TARGETS))"; \
+	if [ -z "$$targets" ]; then echo "RUST_TARGETS is empty" >&2; exit 1; fi; \
+	target_flags=""; \
+	for t in $$targets; do \
+		command -v rustup >/dev/null 2>&1 && rustup target add "$$t" >/dev/null 2>&1 || true; \
+		target_flags="$$target_flags --target $$t"; \
+	done; \
+	echo "==> Parallel Cargo build (-j $(JOBS)) for targets: $$targets"; \
+	env $(RUST_BUILD_ENV) \
+		MACOSX_DEPLOYMENT_TARGET=11.0 \
+		IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+		TVOS_DEPLOYMENT_TARGET=15.0 \
+		cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib $$target_flags; \
+	apple_archives=""; \
+	for t in $$targets; do \
+		case "$$t" in \
+			aarch64-apple-darwin)   sub=darwin_arm64; apple=1 ;; \
+			x86_64-apple-darwin)    sub=darwin_amd64; apple=1 ;; \
+			aarch64-apple-ios)      sub=ios_arm64; apple=1 ;; \
+			aarch64-apple-ios-sim)  sub=ios_arm64_simulator; apple=1 ;; \
+			x86_64-apple-ios)       sub=ios_amd64_simulator; apple=1 ;; \
+			aarch64-apple-tvos)     sub=tvos_arm64; apple=1 ;; \
+			aarch64-apple-tvos-sim) sub=tvos_arm64_simulator; apple=1 ;; \
+			x86_64-apple-tvos)      sub=tvos_amd64_simulator; apple=1 ;; \
+			aarch64-linux-android)  sub=android_arm64; apple=0 ;; \
+			armv7-linux-androideabi) sub=android_arm; apple=0 ;; \
+			x86_64-linux-android)   sub=android_amd64; apple=0 ;; \
+			i686-linux-android)     sub=android_386; apple=0 ;; \
+			x86_64-pc-windows-gnu)  sub=windows_amd64; apple=0 ;; \
+			*)                      sub="$$t"; apple=0 ;; \
+		esac; \
+		mkdir -p "./rust/lib/$$sub"; \
+		cp -f "./rust/target/$$t/release/libhiddify_core_rs.a" "./rust/lib/$$sub/libhiddify_core_rs.a" & \
+		if [ "$$apple" = "1" ]; then \
+			apple_archives="$$apple_archives ./rust/lib/$$sub/libhiddify_core_rs.a"; \
+		fi; \
+	done; \
+	wait; \
+	if [ -n "$$apple_archives" ]; then \
+		$(STRIP_UNWIND_BIN) $$apple_archives; \
+		for a in $$apple_archives; do ranlib "$$a" & done; \
+		wait; \
 	fi
-# 	make webui
 
-
-linux-custom: prepare  install_cronet
-	mkdir -p $(BINDIR)/
-	#env GOARCH=mips $(GOBUILDSRV) -o $(BINDIR)/$(CLINAME) ./cmd/
-	$(load_cronet_env)
-	go build -ldflags="$(LDFLAGS)" -trimpath -tags $(CLI_TAGS) -o $(BINDIR)/$(CLINAME) ./cmd/main
-	chmod +x $(BINDIR)/$(CLINAME)
-	make webui
-
-macos-amd64: rust-lib-darwin-amd64
-	env GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-mmacosx-version-min=10.11 -O2" CGO_LDFLAGS="-mmacosx-version-min=10.11 -O2 -lpthread" CGO_ENABLED=1 go build -trimpath -ldflags="$(EMBED_LDFLAGS)" -tags $(call tags,$(TAGS) $(MACOS_ADD_TAGS)) -buildmode=c-shared -o $(BINDIR)/$(LIBNAME)-amd64.dylib ./platform/desktop
-macos-arm64: rust-lib-darwin-arm64
-	env GOOS=darwin GOARCH=arm64 CGO_CFLAGS="-mmacosx-version-min=10.11 -O2" CGO_LDFLAGS="-mmacosx-version-min=10.11 -O2 -lpthread" CGO_ENABLED=1 go build -trimpath -ldflags="$(EMBED_LDFLAGS)" -tags $(call tags,$(TAGS) $(MACOS_ADD_TAGS)) -buildmode=c-shared -o $(BINDIR)/$(LIBNAME)-arm64.dylib ./platform/desktop
-
-# Packet-tunnel / system-extension bind: the macOS VPN mode, so the same tags as the macOS dylib.
-TUNNEL_TAGS=$(call tags,$(TAGS) $(MACOS_ADD_TAGS))
-
-.PHONY: macos-tunnel
-macos-tunnel: lib_install rust-lib-darwin-amd64 rust-lib-darwin-arm64
-	rm -rf build
-	mkdir -p $(BINDIR)
-	env PATH="$$(go env GOPATH)/bin:$$PATH" GOMODCACHE="$$(go env GOMODCACHE)" gomobile bind -v -target $(MACOS_TUNNEL_TARGET) -macosversion 12.0 -libname HiddifyTunnelCore -tags $(TUNNEL_TAGS) \
-		-trimpath -ldflags "$(LDFLAGS)" \
-		-o $(BINDIR)/HiddifyTunnelCore.xcframework \
-		github.com/sagernet/sing-box/experimental/libbox github.com/hiddify/hiddify-core/v2/hcore/tunnel
-
-macos: prepare macos-amd64 macos-arm64 macos-tunnel
-	
-	lipo -create $(BINDIR)/$(LIBNAME)-amd64.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib -output $(BINDIR)/$(LIBNAME).dylib
-	cp $(BINDIR)/$(LIBNAME).dylib ./$(LIBNAME).dylib 
-	mv $(BINDIR)/$(LIBNAME)-arm64.h $(BINDIR)/desktop.h 
-	test -d $(BINDIR)/HiddifyTunnelCore.xcframework
-	# env GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-mmacosx-version-min=10.15" CGO_LDFLAGS="-mmacosx-version-min=10.15" CGO_LDFLAGS="bin/$(LIBNAME).dylib"  CGO_ENABLED=1 $(GOBUILDSRV)  -o $(BINDIR)/$(CLINAME) ./cmd/bydll
-	# rm ./$(LIBNAME).dylib
-	# chmod +x $(BINDIR)/$(CLINAME)
-
-# Current host arch only; skips the tunnel/admin-bg xcframework (faster local Flutter runs).
-.PHONY: macos-lite
-macos-lite: prepare
-	mkdir -p $(BINDIR)
-	@arch=$$(uname -m); \
-	if [ "$$arch" = "arm64" ]; then \
-		$(MAKE) macos-arm64; \
-		cp $(BINDIR)/$(LIBNAME)-arm64.dylib $(BINDIR)/$(LIBNAME).dylib; \
-		mv $(BINDIR)/$(LIBNAME)-arm64.h $(BINDIR)/desktop.h; \
-	elif [ "$$arch" = "x86_64" ]; then \
-		$(MAKE) macos-amd64; \
-		cp $(BINDIR)/$(LIBNAME)-amd64.dylib $(BINDIR)/$(LIBNAME).dylib; \
-		mv $(BINDIR)/$(LIBNAME)-amd64.h $(BINDIR)/desktop.h; \
-	else \
-		echo "unsupported macOS arch: $$arch" >&2; exit 1; \
-	fi
-	cp $(BINDIR)/$(LIBNAME).dylib ./$(LIBNAME).dylib
-
-
-.PHONY: rust-lib-host rust-lib-darwin-amd64 rust-lib-darwin-arm64 rust-lib-ios rust-lib-ios-full rust-lib-android rust-lib-windows-amd64 cli
 rust-lib-host:
-	@export PATH="$$HOME/.cargo/bin:$$PATH"; \
-	goos=$$(go env GOOS); goarch=$$(go env GOARCH); \
-	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --bin hiddify-core-rs; \
-	mkdir -p ./rust/lib/$${goos}_$${goarch}; \
-	cp ./rust/target/release/libhiddify_core_rs.a ./rust/lib/$${goos}_$${goarch}/libhiddify_core_rs.a; \
-	if [ "$$goos" = "darwin" ]; then \
-		./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/$${goos}_$${goarch}/libhiddify_core_rs.a; \
-		ranlib ./rust/lib/$${goos}_$${goarch}/libhiddify_core_rs.a; \
-	fi
+	@env $(RUST_BUILD_ENV) cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib
 
 rust-lib-darwin-amd64:
-	export PATH="$$HOME/.cargo/bin:$$PATH" && \
-	(command -v rustup >/dev/null 2>&1 && rustup target add x86_64-apple-darwin >/dev/null 2>&1 || true) && \
-	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-core-rs && \
-	MACOSX_DEPLOYMENT_TARGET=10.15 cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target x86_64-apple-darwin && \
-	mkdir -p ./rust/lib/darwin_amd64 && \
-	cp ./rust/target/x86_64-apple-darwin/release/libhiddify_core_rs.a ./rust/lib/darwin_amd64/libhiddify_core_rs.a && \
-	./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/darwin_amd64/libhiddify_core_rs.a && \
-	ranlib ./rust/lib/darwin_amd64/libhiddify_core_rs.a
+	$(MAKE) rust-libs-multi RUST_TARGETS="x86_64-apple-darwin"
 
 rust-lib-darwin-arm64:
-	export PATH="$$HOME/.cargo/bin:$$PATH" && \
-	(command -v rustup >/dev/null 2>&1 && rustup target add aarch64-apple-darwin >/dev/null 2>&1 || true) && \
-	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-core-rs && \
-	MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target aarch64-apple-darwin && \
-	mkdir -p ./rust/lib/darwin_arm64 && \
-	cp ./rust/target/aarch64-apple-darwin/release/libhiddify_core_rs.a ./rust/lib/darwin_arm64/libhiddify_core_rs.a && \
-	./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/darwin_arm64/libhiddify_core_rs.a && \
-	ranlib ./rust/lib/darwin_arm64/libhiddify_core_rs.a
+	$(MAKE) rust-libs-multi RUST_TARGETS="aarch64-apple-darwin"
+
+rust-lib-darwin-universal:
+	$(MAKE) rust-libs-multi RUST_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
+
+rust-lib-ios-device:
+	$(MAKE) rust-libs-multi RUST_TARGETS="aarch64-apple-ios"
 
 rust-lib-ios:
-	export PATH="$$HOME/.cargo/bin:$$PATH" && \
-	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-core-rs && \
-	for pair in aarch64-apple-ios:ios_arm64 aarch64-apple-ios-sim:ios_arm64_simulator x86_64-apple-ios:ios_amd64_simulator; do \
-		triple=$${pair%%:*}; dir=$${pair##*:}; \
-		command -v rustup >/dev/null 2>&1 && rustup target add "$$triple" >/dev/null 2>&1 || true; \
-		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$triple"; \
-		mkdir -p ./rust/lib/"$$dir"; \
-		cp ./rust/target/"$$triple"/release/libhiddify_core_rs.a ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
-		./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
-		ranlib ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
-	done
+	@export PATH="$$HOME/.cargo/bin:$$PATH"; \
+	targets="aarch64-apple-ios aarch64-apple-ios-sim"; \
+	if [ "$${IOS_SIM_X86_64:-0}" = "1" ] || (command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx "x86_64-apple-ios"); then \
+		targets="$$targets x86_64-apple-ios"; \
+	else \
+		rm -f ./rust/lib/ios_amd64_simulator/libhiddify_core_rs.a; \
+	fi; \
+	$(MAKE) rust-libs-multi RUST_TARGETS="$$targets"
 
-rust-lib-ios-full: rust-lib-ios
-	export PATH="$$HOME/.cargo/bin:$$PATH" && \
-	for pair in aarch64-apple-tvos:tvos_arm64 aarch64-apple-tvos-sim:tvos_arm64_simulator x86_64-apple-tvos:tvos_amd64_simulator; do \
-		triple=$${pair%%:*}; dir=$${pair##*:}; \
-		command -v rustup >/dev/null 2>&1 && rustup target add "$$triple" >/dev/null 2>&1 || true; \
-		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$triple"; \
-		mkdir -p ./rust/lib/"$$dir"; \
-		cp ./rust/target/"$$triple"/release/libhiddify_core_rs.a ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
-		./rust/target/release/hiddify-core-rs strip-macho-unwind ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
-		ranlib ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
-	done
+rust-lib-ios-full:
+	$(MAKE) rust-libs-multi RUST_TARGETS="aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-tvos aarch64-apple-tvos-sim x86_64-apple-tvos"
 
 rust-lib-android:
-	export PATH="$$HOME/.cargo/bin:$$PATH" && \
-	for pair in aarch64-linux-android:android_arm64 armv7-linux-androideabi:android_arm x86_64-linux-android:android_amd64 i686-linux-android:android_386; do \
-		triple=$${pair%%:*}; dir=$${pair##*:}; \
-		command -v rustup >/dev/null 2>&1 && rustup target add "$$triple" >/dev/null 2>&1 || true; \
-		cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$triple"; \
-		mkdir -p ./rust/lib/"$$dir"; \
-		cp ./rust/target/"$$triple"/release/libhiddify_core_rs.a ./rust/lib/"$$dir"/libhiddify_core_rs.a; \
-	done
+	$(MAKE) rust-libs-multi RUST_TARGETS="aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android"
 
 rust-lib-windows-amd64:
-	export PATH="$$HOME/.cargo/bin:$$PATH" && \
-	(command -v rustup >/dev/null 2>&1 && rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true) && \
-	cargo build --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target x86_64-pc-windows-gnu && \
-	mkdir -p ./rust/lib/windows_amd64 && \
-	cp ./rust/target/x86_64-pc-windows-gnu/release/libhiddify_core_rs.a ./rust/lib/windows_amd64/libhiddify_core_rs.a
+	$(MAKE) rust-libs-multi RUST_TARGETS="x86_64-pc-windows-gnu"
 
-cli: rust-lib-host
-	mkdir -p $(BINDIR)
-	CGO_ENABLED=1 go build -ldflags="$(LDFLAGS)" -trimpath -tags $(CLI_TAGS) -o $(BINDIR)/$(CLINAME) ./cmd/main
+cli:
+	mkdir -p $(BINDIR) && \
+	host_triple="$$(PATH="$$HOME/.cargo/bin:$$PATH" rustc -vV | sed -n 's/^host: //p')" && \
+	env $(RUST_BUILD_ENV) \
+		MACOSX_DEPLOYMENT_TARGET=11.0 \
+		cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-cli --target "$$host_triple" && \
+	cp -f "./rust/target/$$host_triple/release/hiddify-cli" $(BINDIR)/$(CLINAME) && \
 	chmod +x $(BINDIR)/$(CLINAME)
-
-prepare: rust-lib-host
-	go mod tidy
 
 # Print a Makefile variable, e.g. `make -s print-CLI_TAGS` (used by CI).
 print-%:
 	@echo '$($*)'
 
-# OpenWrt packages of an already built CLI binary, for one OpenWrt architecture:
-#   make openwrt-packages WRT_ARCH=x86_64 WRT_BINARY=bin/HiddifyCli WRT_VERSION=5.3.0
-# The .apk needs apk-tools 3 (`apk mkpkg`) on the PATH; without it only the .ipk is built.
 WRT_ARCH ?= x86_64
 WRT_BINARY ?= $(BINDIR)/$(CLINAME)
 WRT_VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || echo 0.0.0)
 .PHONY: openwrt-packages
 openwrt-packages:
-	release/openwrt/build-ipk.sh $(WRT_ARCH) $(WRT_VERSION) $(WRT_BINARY) $(BINDIR)/openwrt/$(WRT_ARCH)/hiddify-core_$(patsubst v%,%,$(WRT_VERSION))_$(WRT_ARCH).ipk
-	command -v apk >/dev/null && release/openwrt/build-apk.sh $(WRT_ARCH) $(WRT_VERSION) $(WRT_BINARY) $(BINDIR)/openwrt/$(WRT_ARCH) || echo "apk-tools 3 not found: .apk skipped"
+	release/openwrt/build-ipk.sh $(WRT_ARCH) $(WRT_VERSION) $(WRT_BINARY) $(BINDIR)/openwrt/$(WRT_ARCH)/hiddify-core_$(patsubst v%,%,$(WRT_VERSION))_$(WRT_ARCH).ipk && \
+	(command -v apk >/dev/null && release/openwrt/build-apk.sh $(WRT_ARCH) $(WRT_VERSION) $(WRT_BINARY) $(BINDIR)/openwrt/$(WRT_ARCH) || echo "apk-tools 3 not found: .apk skipped") && \
 	release/openwrt/make-feed.sh $(BINDIR)/openwrt/$(WRT_ARCH)
 
 clean:
-	rm $(BINDIR)/*
+	rm -rf $(BINDIR)/* build
 
-
-
-
-.PHONY: release
-release: # Create a new tag for release.	
+release:
 	@bash -c '.github/change_version.sh'
-	
-
-

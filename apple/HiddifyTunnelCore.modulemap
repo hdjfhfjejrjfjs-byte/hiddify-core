@@ -1,0 +1,20 @@
+framework module "HiddifyTunnelCore" {
+    header "ref.h"
+    header "Libbox.objc.h"
+    header "Tunnel.objc.h"
+    header "Universe.objc.h"
+    header "HiddifyTunnelCore.h"
+
+    export *
+
+    link framework "HiddifyTunnelCore"
+    link "c++"
+    link "resolv"
+    link "sqlite3"
+    link "z"
+    link framework "CoreFoundation"
+    link framework "Foundation"
+    link framework "Network"
+    link framework "Security"
+    link framework "SystemConfiguration"
+}

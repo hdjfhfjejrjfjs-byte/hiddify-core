@@ -5,6 +5,7 @@ use crate::secret::{control_data_dir, ensure_control_secret, install_owner};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -283,9 +284,21 @@ fn render_launchd_plist(exe_path: &Path, working_dir: &Path) -> String {
     <key>WorkingDirectory</key><string>{wd}</string>\n\
     <key>RunAtLoad</key><true/>\n\
     <key>KeepAlive</key><true/>\n\
+    <key>ExitTimeOut</key><integer>5</integer>\n\
 </dict>\n\
 </plist>\n"
     )
+}
+
+#[cfg(target_os = "macos")]
+fn force_kill_lingering_admin_bg() {
+    let _ = Command::new("pkill")
+        .args([
+            "-9",
+            "-f",
+            "AdminBgService/Hiddify\\.app/Contents/MacOS/Hiddify --tunnel run",
+        ])
+        .output();
 }
 
 #[cfg(target_os = "macos")]
@@ -327,6 +340,7 @@ fn platform_uninstall() -> Result<(), String> {
             .output();
         fs::remove_file(&plist).map_err(|e| e.to_string())?;
     }
+    force_kill_lingering_admin_bg();
     Ok(())
 }
 
@@ -351,6 +365,7 @@ fn platform_stop() -> Result<(), String> {
         .args(["unload", &plist.to_string_lossy()])
         .output()
         .map_err(|e| e.to_string())?;
+    force_kill_lingering_admin_bg();
     if out.status.success() {
         Ok(())
     } else {

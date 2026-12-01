@@ -1,0 +1,1487 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hiddify_config_conv::builder::inbounds::{drop_auto_redirect, system_proxy_op};
+use hiddify_config_conv::builder::options::{
+    BuildContext, HiddifyOptions, OUTBOUND_BYPASS_TAG, OUTBOUND_DIRECT_FRAGMENT_TAG,
+    OUTBOUND_DIRECT_TAG, OUTBOUND_URL_TEST_TAG,
+};
+use hiddify_config_conv::builder::{build_config, default_clash_api_secret};
+use hiddify_config_conv::parse_profile::parse_profile;
+use hiddify_diagnostics::archive::{
+    ExportDiagnosticsParams, default_live_crash_files, export_diagnostics, list_crash_reports,
+};
+use hiddify_service_ctl::elevate::{is_admin, tun_allowed};
+use hiddify_service_ctl::host_net::{
+    find_lan_ip, host_has_ipv4, host_interfaces_summary, prepare_router_host,
+    restore_router_host, restore_system_proxy,
+};
+use libbox::{
+    CommandServer, DEFAULT_APPLE_NE_MEMORY_LIMIT, PlatformInterface, SetupOptions as LibboxSetup,
+    StartedService, setup as libbox_setup,
+};
+use parking_lot::{Mutex, RwLock};
+use prost_types::Timestamp;
+use sing::CancelToken;
+use sing_box::Box as SingBox;
+use sing_box_common::adapter::Outbound;
+use sing_box_common::log::LogLevel as SbLogLevel;
+use sing_box_option::Options as SingBoxOptions;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::task::JoinHandle;
+
+use crate::mtls::MtlsState;
+use crate::outbounds::{
+    OUTBOUND_SELECT_TAG, build_outbound_group_list, current_outbound_display,
+    resolve_active_outbound,
+};
+use crate::proto::hcommon::{Response as HResponse, ResponseCode};
+use crate::proto::hcore::{
+    ChangeHiddifySettingsRequest, CoreInfoResponse, CoreStates, CrashReport, CrashReportList,
+    ExportDiagnosticsRequest, ExportDiagnosticsResponse, LogLevel, LogMessage, LogType,
+    MessageType, OutboundGroupList, ParseRequest, ParseResponse, SelectOutboundRequest,
+    SetupMode, SetupRequest, SpeedTestRequest, StartRequest, SystemInfo, UrlTestRequest,
+};
+use crate::settings::{SettingValue, get_bool_setting, get_string_setting, put_settings};
+use crate::speedtest::{SpeedDirection, SpeedTestManager};
+
+pub type CoreStoppedCallback = Arc<dyn Fn(i32, String) + Send + Sync + 'static>;
+
+#[derive(Debug, Clone, Default)]
+pub struct DelegatedProxyInfo {
+    pub address: String,
+    pub support_socks: bool,
+}
+
+pub struct CorePaths {
+    pub base_path: PathBuf,
+    pub working_dir: PathBuf,
+    pub temp_dir: PathBuf,
+    pub setup_mode: SetupMode,
+    pub debug: bool,
+}
+
+impl Default for CorePaths {
+    fn default() -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self {
+            base_path: cwd.clone(),
+            working_dir: cwd.clone(),
+            temp_dir: cwd,
+            setup_mode: SetupMode::Old,
+            debug: false,
+        }
+    }
+}
+
+pub struct CoreManager {
+    pub rt: tokio::runtime::Runtime,
+    pub mtls: MtlsState,
+    pub paths: RwLock<CorePaths>,
+    pub hiddify_options: RwLock<HiddifyOptions>,
+    pub core_state: AtomicI32,
+    pub last_core_info: RwLock<CoreInfoResponse>,
+    pub core_info_tx: broadcast::Sender<CoreInfoResponse>,
+    pub log_tx: broadcast::Sender<LogMessage>,
+    pub log_ring: Mutex<Vec<LogMessage>>,
+    pub speed_mgr: Arc<SpeedTestManager>,
+    pub started_service: RwLock<Option<Arc<StartedService>>>,
+    pub command_server: Mutex<Option<(Arc<CommandServer>, JoinHandle<()>)>>,
+    pub platform_interface: RwLock<Option<Arc<dyn PlatformInterface>>>,
+    pub stopped_listener: RwLock<Option<CoreStoppedCallback>>,
+    pub current_profile_name: RwLock<String>,
+    pub delegated_proxy: RwLock<DelegatedProxyInfo>,
+    pub system_proxy_applied: AtomicBool,
+    pub last_system_proxy_addr: RwLock<String>,
+    pub router_mode_active: AtomicBool,
+    pub router_saved_sysctl: Mutex<Option<BTreeMap<String, String>>>,
+    pub device_memory_limit: AtomicI64,
+    pub device_low_memory: AtomicBool,
+    pub memory_limit_enabled: AtomicBool,
+    pub op_lock: AsyncMutex<()>,
+    pub start_cancel: Mutex<CancelToken>,
+    pub run_cancel: Mutex<CancelToken>,
+    pub grpc_servers: Mutex<HashMap<i32, CancelToken>>,
+}
+
+static GLOBAL_CORE: OnceLock<Arc<CoreManager>> = OnceLock::new();
+
+pub fn global_core() -> &'static Arc<CoreManager> {
+    GLOBAL_CORE.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(8 * 1024 * 1024)
+            .thread_name("hiddify-core-rt")
+            .build()
+            .expect("initialize hiddify-core tokio runtime");
+        let (core_info_tx, _) = broadcast::channel(128);
+        let (log_tx, _) = broadcast::channel(1024);
+        let mgr = Arc::new(CoreManager {
+            rt,
+            mtls: MtlsState::new(),
+            paths: RwLock::new(CorePaths::default()),
+            hiddify_options: RwLock::new(HiddifyOptions::default_hiddify_options()),
+            core_state: AtomicI32::new(CoreStates::Stopped as i32),
+            last_core_info: RwLock::new(CoreInfoResponse {
+                core_state: CoreStates::Stopped as i32,
+                message_type: MessageType::Empty as i32,
+                message: String::new(),
+            }),
+            core_info_tx,
+            log_tx,
+            log_ring: Mutex::new(Vec::with_capacity(512)),
+            speed_mgr: SpeedTestManager::new(),
+            started_service: RwLock::new(None),
+            command_server: Mutex::new(None),
+            platform_interface: RwLock::new(None),
+            stopped_listener: RwLock::new(None),
+            current_profile_name: RwLock::new(String::new()),
+            delegated_proxy: RwLock::new(DelegatedProxyInfo::default()),
+            system_proxy_applied: AtomicBool::new(false),
+            last_system_proxy_addr: RwLock::new("127.0.0.1:12334".to_string()),
+            router_mode_active: AtomicBool::new(false),
+            router_saved_sysctl: Mutex::new(None),
+            device_memory_limit: AtomicI64::new(0),
+            device_low_memory: AtomicBool::new(false),
+            memory_limit_enabled: AtomicBool::new(cfg!(target_os = "ios")),
+            op_lock: AsyncMutex::new(()),
+            start_cancel: Mutex::new(CancelToken::new()),
+            run_cancel: Mutex::new(CancelToken::new()),
+            grpc_servers: Mutex::new(HashMap::new()),
+        });
+
+        if std::env::var_os("RUST_TEST_THREADS").is_none() {
+            let prev_hook = std::panic::take_hook();
+            let hook_mgr = Arc::downgrade(&mgr);
+            std::panic::set_hook(Box::new(move |info| {
+                let msg = format!("PANIC: {info}");
+                eprintln!("{msg}");
+                if let Some(m) = hook_mgr.upgrade() {
+                    let wd = m.paths.read().working_dir.clone();
+                    if !wd.as_os_str().is_empty() {
+                        let _ = fs::write(wd.join("data").join("panic.log"), format!("{msg}\n"));
+                    }
+                    m.emit_log(LogLevel::Fatal, LogType::Core, msg);
+                }
+                prev_hook(info);
+            }));
+        }
+
+        mgr
+    })
+}
+
+pub fn build_id() -> &'static str {
+    env!("HIDDIFY_EMBED_BUILD_ID")
+}
+
+pub fn core_commit() -> &'static str {
+    env!("HIDDIFY_EMBED_COMMIT")
+}
+
+pub fn core_version() -> &'static str {
+    env!("HIDDIFY_EMBED_VERSION")
+}
+
+impl CoreManager {
+    pub fn current_state(&self) -> CoreStates {
+        CoreStates::try_from(self.core_state.load(Ordering::Acquire))
+            .unwrap_or(CoreStates::Stopped)
+    }
+
+    pub fn set_core_status(
+        &self,
+        state: CoreStates,
+        msg_type: MessageType,
+        message: impl Into<String>,
+    ) -> CoreInfoResponse {
+        let msg = message.into();
+        self.core_state.store(state as i32, Ordering::Release);
+        let resp = CoreInfoResponse {
+            core_state: state as i32,
+            message_type: msg_type as i32,
+            message: msg,
+        };
+        *self.last_core_info.write() = resp.clone();
+        let _ = self.core_info_tx.send(resp.clone());
+        resp
+    }
+
+    pub fn emit_log(&self, level: LogLevel, log_type: LogType, message: impl Into<String>) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let entry = LogMessage {
+            level: level as i32,
+            r#type: log_type as i32,
+            message: message.into(),
+            time: Some(Timestamp {
+                seconds: now.as_secs() as i64,
+                nanos: now.subsec_nanos() as i32,
+            }),
+        };
+        {
+            let mut ring = self.log_ring.lock();
+            if ring.len() >= 512 {
+                ring.remove(0);
+            }
+            ring.push(entry.clone());
+        }
+        let _ = self.log_tx.send(entry);
+    }
+
+    pub fn set_device_memory(&self, memory_limit: i64, low_memory: bool) {
+        self.device_memory_limit
+            .store(memory_limit, Ordering::Release);
+        self.device_low_memory.store(low_memory, Ordering::Release);
+    }
+
+    pub fn set_memory_limit_enabled(&self, enabled: bool) {
+        self.memory_limit_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_stopped_listener(&self, listener: Option<CoreStoppedCallback>) {
+        *self.stopped_listener.write() = listener;
+    }
+
+    fn notify_unexpected_stop(&self, msg_type: MessageType, reason: &str) {
+        if let Some(cb) = self.stopped_listener.read().clone() {
+            let text = reason.to_string();
+            let code = msg_type as i32;
+            std::thread::spawn(move || cb(code, text));
+        }
+    }
+
+    pub fn box_instance(&self) -> Option<Arc<SingBox>> {
+        self.started_service
+            .read()
+            .as_ref()
+            .and_then(|ss| ss.instance())
+            .map(|di| Arc::clone(di.box_instance()))
+    }
+
+    pub fn setup(
+        self: &Arc<Self>,
+        params: &SetupRequest,
+        platform: Option<Arc<dyn PlatformInterface>>,
+    ) -> Result<(), String> {
+        let mode = SetupMode::try_from(params.mode).unwrap_or(SetupMode::Old);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let base_path = if params.base_path.is_empty() {
+            cwd.clone()
+        } else {
+            PathBuf::from(&params.base_path)
+        };
+        let working_dir = if params.working_dir.is_empty() {
+            base_path.clone()
+        } else {
+            PathBuf::from(&params.working_dir)
+        };
+        let temp_dir = if params.temp_dir.is_empty() {
+            working_dir.join("temp")
+        } else {
+            PathBuf::from(&params.temp_dir)
+        };
+
+        fs::create_dir_all(&base_path).map_err(|e| format!("create base_path: {e}"))?;
+        fs::create_dir_all(working_dir.join("data"))
+            .map_err(|e| format!("create working_dir/data: {e}"))?;
+        fs::create_dir_all(&temp_dir).map_err(|e| format!("create temp_dir: {e}"))?;
+
+        let oom_limit = {
+            let dev = self.device_memory_limit.load(Ordering::Acquire);
+            if dev > 0 {
+                dev
+            } else if cfg!(target_os = "ios") {
+                DEFAULT_APPLE_NE_MEMORY_LIMIT
+            } else {
+                0
+            }
+        };
+
+        libbox_setup(&LibboxSetup {
+            base_path: base_path.to_string_lossy().into_owned(),
+            working_path: working_dir.to_string_lossy().into_owned(),
+            temp_path: temp_dir.to_string_lossy().into_owned(),
+            fix_android_stack: params.fix_android_stack,
+            log_max_lines: 200,
+            debug: params.debug,
+            oom_killer_enabled: oom_limit > 0,
+            oom_memory_limit: oom_limit,
+            ..Default::default()
+        })
+        .map_err(|e| format!("libbox setup: {e}"))?;
+
+        redirect_stderr_to_file(&working_dir.join("data").join(format!(
+            "stderr{}.log",
+            setup_mode_name(mode)
+        )));
+
+        if let Some(p) = platform {
+            *self.platform_interface.write() = Some(p);
+        }
+        {
+            let mut paths = self.paths.write();
+            paths.base_path = base_path.clone();
+            paths.working_dir = working_dir.clone();
+            paths.temp_dir = temp_dir;
+            paths.setup_mode = mode;
+            paths.debug = params.debug;
+        }
+        self.speed_mgr.set_working_dir(&working_dir);
+        let _ = std::env::set_current_dir(&working_dir);
+
+        // Clean leftover system proxy from a previous crashed run (desktop modes)
+        if !cfg!(target_os = "ios") && !cfg!(target_os = "android") && mode != SetupMode::Old {
+            if let Some(prev_addr) = get_string_setting(&working_dir, "lastSystemProxyAddress") {
+                if !prev_addr.is_empty() {
+                    let _ = restore_system_proxy(&prev_addr);
+                }
+            }
+        }
+
+        // Start gRPC server when `mode != OLD`
+        if mode != SetupMode::Old && !params.listen.is_empty() {
+            let is_mtls = matches!(mode, SetupMode::GrpcNormal | SetupMode::GrpcBackground);
+            if is_mtls {
+                let _ = self.mtls.ensure_server_certificate(&working_dir)?;
+                let _ = self.mtls.trust_stored_client_certificate(&base_path);
+            }
+            crate::grpc_server::start_grpc_server_by_mode(self, &params.listen, mode)?;
+        }
+
+        // Load saved HiddifySettingsJson if present
+        let saved_json = get_string_setting(&working_dir, "HiddifySettingsJson").unwrap_or_default();
+        let _ = self.change_hiddify_settings(
+            &ChangeHiddifySettingsRequest {
+                hiddify_settings_json: saved_json,
+            },
+            false,
+        );
+
+        Ok(())
+    }
+
+    pub fn change_hiddify_settings(
+        &self,
+        req: &ChangeHiddifySettingsRequest,
+        persist: bool,
+    ) -> Result<CoreInfoResponse, String> {
+        if req.hiddify_settings_json.trim().is_empty() {
+            *self.hiddify_options.write() = HiddifyOptions::default_hiddify_options();
+            return Ok(self.last_core_info.read().clone());
+        }
+        if persist {
+            let wd = self.paths.read().working_dir.clone();
+            let _ = put_settings(
+                &wd,
+                &[(
+                    "HiddifySettingsJson",
+                    SettingValue::String(req.hiddify_settings_json.clone()),
+                )],
+            );
+        }
+        let parsed = HiddifyOptions::from_json_with_defaults(&req.hiddify_settings_json)?;
+
+        if let Some(box_inst) = self.box_instance() {
+            if !parsed.log_level.is_empty() {
+                let _ = box_inst.log_factory().set_level_str(&parsed.log_level);
+            }
+        }
+        *self.hiddify_options.write() = parsed;
+        Ok(self.last_core_info.read().clone())
+    }
+
+    pub async fn parse_config(&self, req: &ParseRequest) -> Result<ParseResponse, String> {
+        let raw_bytes = if !req.content.is_empty() {
+            req.content.as_bytes().to_vec()
+        } else {
+            let src_path = if !req.temp_path.is_empty() {
+                &req.temp_path
+            } else {
+                &req.config_path
+            };
+            fs::read(src_path).map_err(|e| format!("read profile {src_path}: {e}"))?
+        };
+
+        let hopt = self.hiddify_options.read().clone();
+        let parsed_json = parse_and_validate_profile(&raw_bytes, &hopt).await?;
+
+        if !req.config_path.is_empty() {
+            if let Some(parent) = Path::new(&req.config_path).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(&req.config_path, parsed_json.as_bytes())
+                .map_err(|e| format!("write parsed profile {}: {e}", req.config_path))?;
+        }
+
+        Ok(ParseResponse {
+            response_code: ResponseCode::Ok as i32,
+            content: parsed_json,
+            message: String::new(),
+        })
+    }
+
+    /// Queues an asynchronous start and returns `STARTING` immediately (`Core.Start` gRPC semantics).
+    pub fn queue_start_background(self: &Arc<Self>, req: StartRequest) -> CoreInfoResponse {
+        let st = self.current_state();
+        if matches!(
+            st,
+            CoreStates::Starting | CoreStates::Waiting | CoreStates::Started | CoreStates::NoAvailableProxies
+        ) {
+            return CoreInfoResponse {
+                core_state: st as i32,
+                message_type: MessageType::AlreadyStarted as i32,
+                message: "instance already started".to_string(),
+            };
+        }
+        if st != CoreStates::Stopped {
+            return CoreInfoResponse {
+                core_state: st as i32,
+                message_type: MessageType::InstanceNotStopped as i32,
+                message: "the core can be started only once it is stopped".to_string(),
+            };
+        }
+        let resp = self.set_core_status(CoreStates::Starting, MessageType::Empty, "");
+        let cancel = CancelToken::new();
+        *self.start_cancel.lock() = cancel.clone();
+        let mgr = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _guard = mgr.op_lock.lock().await;
+            if cancel.is_cancelled() {
+                if mgr.current_state() == CoreStates::Starting {
+                    mgr.set_core_status(
+                        CoreStates::Stopped,
+                        MessageType::InstanceNotStarted,
+                        "start cancelled",
+                    );
+                }
+                return;
+            }
+            let _ = mgr.start_service_locked(&req, &cancel).await;
+        });
+        resp
+    }
+
+    /// Starts synchronously (waiting for the operation lock) and returns final outcome (`WAITING` / error).
+    pub async fn start_service_wait(
+        self: &Arc<Self>,
+        req: &StartRequest,
+    ) -> Result<CoreInfoResponse, String> {
+        let cancel = CancelToken::new();
+        *self.start_cancel.lock() = cancel.clone();
+        let _guard = self.op_lock.lock().await;
+        if cancel.is_cancelled() {
+            return Err("start cancelled".to_string());
+        }
+        self.start_service_locked(req, &cancel).await
+    }
+
+    async fn start_service_locked(
+        self: &Arc<Self>,
+        raw_req: &StartRequest,
+        cancel: &CancelToken,
+    ) -> Result<CoreInfoResponse, String> {
+        let cur = self.current_state();
+        if !matches!(cur, CoreStates::Stopped | CoreStates::Starting) {
+            return Ok(CoreInfoResponse {
+                core_state: cur as i32,
+                message_type: MessageType::AlreadyStarted as i32,
+                message: "instance already started".to_string(),
+            });
+        }
+        self.set_core_status(CoreStates::Starting, MessageType::Empty, "");
+
+        let req = match self.load_or_resolve_start_request(raw_req) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_core_status(
+                    CoreStates::Stopped,
+                    MessageType::ErrorBuildingConfig,
+                    &e,
+                );
+                self.notify_unexpected_stop(MessageType::ErrorBuildingConfig, &e);
+                return Err(e);
+            }
+        };
+
+        let (mut built_json, delegated_proxy) = match self.build_running_config_json(&req).await {
+            Ok(v) => v,
+            Err(e) => {
+                let r = self.set_core_status(
+                    CoreStates::Stopped,
+                    MessageType::ErrorBuildingConfig,
+                    &e,
+                );
+                self.notify_unexpected_stop(MessageType::ErrorBuildingConfig, &e);
+                let _ = r;
+                return Err(e);
+            }
+        };
+
+        if cancel.is_cancelled() {
+            let r = self.set_core_status(
+                CoreStates::Stopped,
+                MessageType::InstanceNotStarted,
+                "start cancelled",
+            );
+            return Ok(r);
+        }
+
+        self.save_last_start_request(&req);
+        let wd = self.paths.read().working_dir.clone();
+        let base_path = self.paths.read().base_path.clone();
+        let _ = fs::write(wd.join("data").join("current-config.json"), built_json.as_bytes());
+
+        if req.delay_start {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Ok(self.set_core_status(CoreStates::Stopped, MessageType::InstanceNotStarted, "start cancelled"));
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+
+        let hopt = self.hiddify_options.read().clone();
+        let router_mode = hopt.router_mode;
+        if router_mode {
+            let prep = prepare_router_host();
+            *self.router_saved_sysctl.lock() = Some(prep.saved);
+            self.router_mode_active.store(true, Ordering::Release);
+        }
+
+        let mem_limit_on = cfg!(target_os = "ios")
+            || (!req.disable_memory_limit && self.memory_limit_enabled.load(Ordering::Acquire));
+        let oom_limit = if mem_limit_on {
+            let dev = self.device_memory_limit.load(Ordering::Acquire);
+            if dev > 0 {
+                dev as u64
+            } else if cfg!(target_os = "ios") {
+                DEFAULT_APPLE_NE_MEMORY_LIMIT as u64
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let plat = self.platform_interface.read().clone();
+        let ss = StartedService::new(plat, oom_limit > 0, oom_limit);
+        let mut start_res = ss.start_or_reload_service(&built_json, None).await;
+
+        // Graceful fallback without `auto_redirect` if Linux nftables/iptables is unavailable
+        if let Err(ref err_msg) = start_res {
+            if !router_mode
+                && (err_msg.contains("auto_redirect")
+                    || err_msg.contains("nft")
+                    || err_msg.contains("iptables"))
+            {
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&built_json) {
+                    drop_auto_redirect(&mut val);
+                    if let Ok(re_json) = serde_json::to_string_pretty(&val) {
+                        built_json = re_json;
+                        let _ = fs::write(
+                            wd.join("data").join("current-config.json"),
+                            built_json.as_bytes(),
+                        );
+                        start_res = ss.start_or_reload_service(&built_json, None).await;
+                    }
+                }
+            }
+        }
+
+        if let Err(err_msg) = start_res {
+            if router_mode {
+                let saved = self.router_saved_sysctl.lock().take();
+                restore_router_host(saved);
+                self.router_mode_active.store(false, Ordering::Release);
+            }
+            eprintln!("hiddify-core: start service failed: {err_msg}");
+            self.emit_log(
+                LogLevel::Error,
+                LogType::Core,
+                format!("start service failed: {err_msg}"),
+            );
+            self.set_core_status(CoreStates::Stopped, MessageType::StartService, &err_msg);
+            self.notify_unexpected_stop(MessageType::StartService, &err_msg);
+            return Err(err_msg);
+        }
+
+        if cancel.is_cancelled() {
+            let _ = ss.close_service().await;
+            if router_mode {
+                let saved = self.router_saved_sysctl.lock().take();
+                restore_router_host(saved);
+                self.router_mode_active.store(false, Ordering::Release);
+            }
+            return Ok(self.set_core_status(
+                CoreStates::Stopped,
+                MessageType::InstanceNotStarted,
+                "start cancelled",
+            ));
+        }
+
+        *self.delegated_proxy.write() = delegated_proxy;
+        *self.started_service.write() = Some(Arc::clone(&ss));
+
+        // Start Unix/TCP CommandServer so `LibboxNewStandaloneCommandClient` (iOS Runner) works
+        self.start_command_server(&base_path, Arc::clone(&ss));
+
+        // Publish `WAITING` BEFORE starting connectivity watcher (`v2/hcore/start.go:327-332` parity)
+        let resp = self.set_core_status(CoreStates::Waiting, MessageType::Empty, "");
+
+        // Wire SingBox log stream into `CoreManager::log_tx` + spawn connectivity watcher
+        let run_cancel = CancelToken::new();
+        *self.run_cancel.lock() = run_cancel.clone();
+        if let Some(inst) = ss.instance() {
+            self.spawn_box_log_forwarder(Arc::clone(inst.box_instance()), run_cancel.clone());
+            self.spawn_connectivity_watcher(Arc::clone(inst.box_instance()), run_cancel);
+        }
+
+        self.emit_log(
+            LogLevel::Info,
+            LogType::Core,
+            "core is up (WAITING for connectivity probe)",
+        );
+        Ok(resp)
+    }
+
+    pub fn queue_stop_background(self: &Arc<Self>) -> CoreInfoResponse {
+        self.start_cancel.lock().cancel();
+        let cur = self.current_state();
+        if cur == CoreStates::Stopped {
+            return CoreInfoResponse {
+                core_state: CoreStates::Stopped as i32,
+                message_type: MessageType::Empty as i32,
+                message: String::new(),
+            };
+        }
+        let resp = self.set_core_status(CoreStates::Stopping, MessageType::Empty, "");
+        let mgr = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _guard = mgr.op_lock.lock().await;
+            let _ = mgr.stop_service_locked().await;
+        });
+        resp
+    }
+
+    pub async fn stop_service_wait(self: &Arc<Self>) -> Result<CoreInfoResponse, String> {
+        self.start_cancel.lock().cancel();
+        let _guard = self.op_lock.lock().await;
+        self.stop_service_locked().await
+    }
+
+    async fn stop_service_locked(&self) -> Result<CoreInfoResponse, String> {
+        self.run_cancel.lock().cancel();
+        self.stop_command_server().await;
+        let taken = self.started_service.write().take();
+        if let Some(ss) = taken {
+            let _ = ss.close_service().await;
+        }
+        if self.router_mode_active.swap(false, Ordering::AcqRel) {
+            let saved = self.router_saved_sysctl.lock().take();
+            restore_router_host(saved);
+        }
+        if self.system_proxy_applied.swap(false, Ordering::AcqRel) {
+            let addr = self.last_system_proxy_addr.read().clone();
+            if !addr.is_empty() {
+                let _ = restore_system_proxy(&addr);
+            }
+        }
+        *self.delegated_proxy.write() = DelegatedProxyInfo::default();
+        self.speed_mgr.mark_cached_on_stop();
+        Ok(self.set_core_status(CoreStates::Stopped, MessageType::Empty, ""))
+    }
+
+    pub fn queue_restart_background(self: &Arc<Self>, req: StartRequest) -> CoreInfoResponse {
+        self.start_cancel.lock().cancel();
+        let resp = self.set_core_status(CoreStates::Stopping, MessageType::Empty, "");
+        let cancel = CancelToken::new();
+        *self.start_cancel.lock() = cancel.clone();
+        let mgr = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _guard = mgr.op_lock.lock().await;
+            let _ = mgr.stop_service_locked().await;
+            if !cancel.is_cancelled() {
+                let _ = mgr.start_service_locked(&req, &cancel).await;
+            }
+        });
+        resp
+    }
+
+    pub async fn hot_reload(
+        self: &Arc<Self>,
+        req: &StartRequest,
+    ) -> Result<CoreInfoResponse, String> {
+        let cur = self.current_state();
+        if cur == CoreStates::Stopped {
+            return Ok(self.queue_start_background(req.clone()));
+        }
+        let _guard = self.op_lock.lock().await;
+        let Some(ss) = self.started_service.read().clone() else {
+            return Ok(CoreInfoResponse {
+                core_state: CoreStates::Stopped as i32,
+                message_type: MessageType::InstanceNotStarted as i32,
+                message: "core is not running".to_string(),
+            });
+        };
+
+        let resolved = self.load_or_resolve_start_request(req)?;
+        let (built_json, delegated_proxy) = self.build_running_config_json(&resolved).await?;
+        let new_opts = SingBoxOptions::from_jsonc_str(&built_json)
+            .map_err(|e| format!("decode hot-reload options: {e}"))?;
+
+        if ss.is_tun_changed(&new_opts).await.unwrap_or(true) {
+            return Ok(CoreInfoResponse {
+                core_state: self.current_state() as i32,
+                message_type: MessageType::HotReloadFailed as i32,
+                message: "TUN configuration changed; full restart required".to_string(),
+            });
+        }
+
+        let prev_state = self.current_state();
+        self.set_core_status(CoreStates::HotReloading, MessageType::Empty, "");
+        match ss.hot_reload(&new_opts).await {
+            Ok(_) => {
+                self.save_last_start_request(&resolved);
+                let wd = self.paths.read().working_dir.clone();
+                let _ = fs::write(
+                    wd.join("data").join("current-config.json"),
+                    built_json.as_bytes(),
+                );
+                *self.delegated_proxy.write() = delegated_proxy;
+                let restored = if matches!(
+                    prev_state,
+                    CoreStates::Started | CoreStates::Waiting | CoreStates::NoAvailableProxies
+                ) {
+                    prev_state
+                } else {
+                    CoreStates::Started
+                };
+                Ok(self.set_core_status(restored, MessageType::Empty, ""))
+            }
+            Err(err) => {
+                self.set_core_status(prev_state, MessageType::Empty, "");
+                Ok(CoreInfoResponse {
+                    core_state: prev_state as i32,
+                    message_type: MessageType::HotReloadFailed as i32,
+                    message: err,
+                })
+            }
+        }
+    }
+
+    fn start_command_server(&self, base_path: &Path, ss: Arc<StartedService>) {
+        if let Some((prev_srv, prev_handle)) = self.command_server.lock().take() {
+            prev_handle.abort();
+            self.rt.spawn(async move {
+                prev_srv.close().await;
+            });
+        }
+        let srv = CommandServer::new(ss, base_path, 0, String::new());
+        let srv_clone = Arc::clone(&srv);
+        let handle = self.rt.spawn(async move {
+            let _ = srv_clone.start().await;
+        });
+        *self.command_server.lock() = Some((srv, handle));
+    }
+
+    async fn stop_command_server(&self) {
+        let taken = self.command_server.lock().take();
+        if let Some((srv, handle)) = taken {
+            handle.abort();
+            srv.close().await;
+        }
+    }
+
+    fn spawn_box_log_forwarder(self: &Arc<Self>, box_inst: Arc<SingBox>, cancel: CancelToken) {
+        let mut rx = box_inst.log_factory().subscribe();
+        let initial_entries = box_inst.log_factory().recent_entries();
+        let mgr = Arc::clone(self);
+        let map_entry = |entry: sing_box_common::log::LogEntry| -> (LogLevel, String) {
+            let lvl = match entry.level {
+                SbLogLevel::Trace => LogLevel::Trace,
+                SbLogLevel::Debug => LogLevel::Debug,
+                SbLogLevel::Info => LogLevel::Info,
+                SbLogLevel::Warn => LogLevel::Warning,
+                SbLogLevel::Error => LogLevel::Error,
+                SbLogLevel::Fatal | SbLogLevel::Panic => LogLevel::Fatal,
+            };
+            let text = if entry.tag.is_empty() {
+                entry.message
+            } else {
+                format!("[{}] {}", entry.tag, entry.message)
+            };
+            (lvl, text)
+        };
+        for entry in initial_entries {
+            let (lvl, text) = map_entry(entry);
+            mgr.emit_log(lvl, LogType::Service, text);
+        }
+        self.rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = rx.recv() => {
+                        match res {
+                            Ok(entry) => {
+                                let (lvl, text) = map_entry(entry);
+                                mgr.emit_log(lvl, LogType::Service, text);
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_connectivity_watcher(self: &Arc<Self>, box_inst: Arc<SingBox>, cancel: CancelToken) {
+        let mgr = Arc::clone(self);
+        self.rt.spawn(async move {
+            let mon = box_inst.monitoring();
+            let mut rx = mon.subscribe();
+
+            // Collect non-direct leaf proxy outbounds from `"lowest"` (`v2/hcore/connectivity.go` parity),
+            // falling back to `"select"` when `"lowest"` is absent (single-proxy profiles).
+            let collect_probe_leaves = |b: &SingBox| -> Vec<String> {
+                let is_builtin_direct = |tag: &str| {
+                    matches!(
+                        tag,
+                        OUTBOUND_DIRECT_TAG
+                            | OUTBOUND_BYPASS_TAG
+                            | OUTBOUND_DIRECT_FRAGMENT_TAG
+                            | "direct"
+                            | "block"
+                    )
+                };
+                let om = b.outbound_manager();
+                let root_tag = if om.outbound(OUTBOUND_URL_TEST_TAG).is_some() {
+                    OUTBOUND_URL_TEST_TAG
+                } else {
+                    OUTBOUND_SELECT_TAG
+                };
+                let mut out = Vec::new();
+                if let Some(root) = om.outbound(root_tag) {
+                    if let Some(grp) = root.as_group() {
+                        for member in grp.all_members() {
+                            if is_builtin_direct(&member) {
+                                continue;
+                            }
+                            if let Some(m_ob) = om.outbound(&member) {
+                                if m_ob.as_group().is_some() {
+                                    continue;
+                                }
+                                out.push(member);
+                            }
+                        }
+                    } else if !is_builtin_direct(root.tag()) {
+                        out.push(root.tag().to_string());
+                    }
+                }
+                if out.is_empty() {
+                    let leaf = resolve_active_outbound(b, OUTBOUND_SELECT_TAG);
+                    if !leaf.is_empty() && !is_builtin_direct(&leaf) {
+                        out.push(leaf);
+                    }
+                }
+                out
+            };
+
+            let decide_state = |b: &SingBox| -> CoreStates {
+                let leaves = collect_probe_leaves(b);
+                if leaves.is_empty() {
+                    return CoreStates::Started;
+                }
+                let histories = b.monitoring().all_histories();
+                if let Some(grp_h) = histories.get(OUTBOUND_URL_TEST_TAG) {
+                    if grp_h.delay_ms > 0 && grp_h.error.is_none() {
+                        return CoreStates::Started;
+                    }
+                }
+                let mut any_pending = false;
+                for tag in &leaves {
+                    match histories.get(tag) {
+                        Some(h) if h.delay_ms > 0 && h.error.is_none() => {
+                            return CoreStates::Started;
+                        }
+                        Some(_) => {}
+                        None => {
+                            any_pending = true;
+                        }
+                    }
+                }
+                if any_pending {
+                    CoreStates::Waiting
+                } else {
+                    CoreStates::NoAvailableProxies
+                }
+            };
+
+            // Kick off immediate concurrent probes (bounded concurrency = 8) across leaf proxies
+            let box_probe = Arc::clone(&box_inst);
+            let probe_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let leaves = collect_probe_leaves(&box_probe);
+                let sem = Arc::new(tokio::sync::Semaphore::new(8));
+                let mut tasks = Vec::with_capacity(leaves.len());
+                for tag in leaves {
+                    if let Some(ob) = box_probe.outbound_manager().outbound(&tag) {
+                        let sem_c = Arc::clone(&sem);
+                        let b_c = Arc::clone(&box_probe);
+                        let tok_c = probe_cancel.clone();
+                        tasks.push(tokio::spawn(async move {
+                            let Ok(_permit) = sem_c.acquire().await else {
+                                return;
+                            };
+                            if tok_c.is_cancelled() {
+                                return;
+                            }
+                            let logger = b_c.log_factory().logger("monitoring");
+                            match b_c.monitoring().url_test_outbound(&tok_c, &ob, None).await {
+                                Ok(ms) => {
+                                    logger.info(format!("MONITORING result {}: {} ms", ob.tag(), ms));
+                                }
+                                Err(e) => {
+                                    logger.warn(format!("MONITORING failed {}: {}", ob.tag(), e));
+                                }
+                            }
+                        }));
+                    }
+                }
+                for t in tasks {
+                    let _ = t.await;
+                }
+            });
+
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {}
+                    res = rx.recv() => {
+                        match res {
+                            Ok(_) => {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+                let cur = mgr.current_state();
+                if !matches!(
+                    cur,
+                    CoreStates::Waiting | CoreStates::Started | CoreStates::NoAvailableProxies
+                ) {
+                    continue;
+                }
+                let next = decide_state(&box_inst);
+                if next != cur {
+                    mgr.set_core_status(next, MessageType::Empty, "");
+                }
+            }
+        });
+    }
+
+    fn load_or_resolve_start_request(&self, in_req: &StartRequest) -> Result<StartRequest, String> {
+        if !in_req.config_content.is_empty() || !in_req.config_path.is_empty() {
+            return Ok(in_req.clone());
+        }
+        let wd = self.paths.read().working_dir.clone();
+        let last_path = get_string_setting(&wd, "lastStartRequestPath").unwrap_or_default();
+        let last_content = get_string_setting(&wd, "lastStartRequestContent").unwrap_or_default();
+        let last_name = get_string_setting(&wd, "lastStartRequestName").unwrap_or_default();
+        if last_path.is_empty() && last_content.is_empty() {
+            return Err("no saved start configuration found".to_string());
+        }
+        let resolved_path = resolve_in_working_dir(&wd, &last_path);
+        let disable_mem =
+            get_bool_setting(&wd, "lastStartRequestDisableMemoryLimit").unwrap_or(false);
+        Ok(StartRequest {
+            config_path: resolved_path,
+            config_content: last_content,
+            config_name: last_name,
+            disable_memory_limit: disable_mem,
+            ..Default::default()
+        })
+    }
+
+    fn save_last_start_request(&self, req: &StartRequest) {
+        if req.config_content.is_empty() && req.config_path.is_empty() {
+            return;
+        }
+        *self.current_profile_name.write() = req.config_name.clone();
+        let wd = self.paths.read().working_dir.clone();
+        let rel_path = make_working_relative(&wd, &req.config_path);
+        let _ = put_settings(
+            &wd,
+            &[
+                ("lastStartRequestPath", SettingValue::String(rel_path)),
+                (
+                    "lastStartRequestContent",
+                    SettingValue::String(req.config_content.clone()),
+                ),
+                (
+                    "lastStartRequestName",
+                    SettingValue::String(req.config_name.clone()),
+                ),
+                (
+                    "lastStartRequestDisableMemoryLimit",
+                    SettingValue::Bool(req.disable_memory_limit),
+                ),
+            ],
+        );
+    }
+
+    async fn build_running_config_json(
+        &self,
+        req: &StartRequest,
+    ) -> Result<(String, DelegatedProxyInfo), String> {
+        let raw_bytes = if !req.config_content.is_empty() {
+            req.config_content.as_bytes().to_vec()
+        } else if !req.config_path.is_empty() {
+            fs::read(&req.config_path)
+                .map_err(|e| format!("read config {}: {e}", req.config_path))?
+        } else {
+            return Err("empty configuration".to_string());
+        };
+
+        if req.enable_raw_config {
+            let text = String::from_utf8(raw_bytes)
+                .map_err(|_| "raw config is not valid UTF-8".to_string())?;
+            let _ = SingBoxOptions::from_jsonc_str(&text)
+                .map_err(|e| format!("parse raw sing-box config: {e}"))?;
+            return Ok((text, DelegatedProxyInfo::default()));
+        }
+
+        let hopt = self.hiddify_options.read().clone();
+        let parsed_singbox_json = parse_and_validate_profile(&raw_bytes, &hopt).await?;
+
+        let ctx = BuildContext {
+            is_admin: is_admin(),
+            host_has_ipv4: host_has_ipv4(),
+            ipv6_supported: true,
+            auto_redirect_available: cfg!(target_os = "linux") && is_admin(),
+            system_tls_engine: String::new(),
+            clash_api_secret: Some(default_clash_api_secret()),
+            skip_dns_block_check: false,
+            ..BuildContext::default()
+        };
+
+        let build_res = build_config(parsed_singbox_json.as_bytes(), &hopt, &ctx)?;
+        let mut root_val: serde_json::Value = serde_json::from_str(&build_res.config_json)
+            .map_err(|e| format!("decode built config JSON: {e}"))?;
+
+        // Strip `tun` inbound if neither platform interface nor root TUN permission is available
+        let has_platform = self.platform_interface.read().is_some();
+        if !has_platform && !tun_allowed() && !cfg!(target_os = "ios") && !cfg!(target_os = "android")
+        {
+            if let Some(inbounds) = root_val.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+                inbounds.retain(|ib| ib.get("type").and_then(|t| t.as_str()) != Some("tun"));
+            }
+        }
+
+        let mut delegated = DelegatedProxyInfo::default();
+        if let Some(op) = system_proxy_op(&mut root_val, hopt.delegate_system_proxy) {
+            if hopt.delegate_system_proxy && !op.address.is_empty() {
+                delegated = DelegatedProxyInfo {
+                    address: op.address,
+                    support_socks: op.support_socks,
+                };
+            }
+        }
+
+        let final_json = serde_json::to_string_pretty(&root_val).map_err(|e| e.to_string())?;
+        Ok((final_json, delegated))
+    }
+
+    pub fn read_system_info(&self, prev: Option<&SystemInfo>) -> SystemInfo {
+        let mem = hiddify_net::sys_metrics::process_memory_bytes() as i64;
+        let mut info = SystemInfo {
+            memory: mem,
+            goroutines: 1,
+            ..Default::default()
+        };
+        if let Some(ss) = self.started_service.read().as_ref() {
+            let st = ss.read_status();
+            info.downlink_total = st.downlink_total as i64;
+            info.uplink_total = st.uplink_total as i64;
+            info.connections_in = st.connections_in as i32;
+            info.connections_out = st.connections_out as i32;
+            info.traffic_available = st.traffic_available;
+            if let Some(p) = prev {
+                info.uplink = (info.uplink_total - p.uplink_total).max(0);
+                info.downlink = (info.downlink_total - p.downlink_total).max(0);
+            }
+            if let Some(box_inst) = self.box_instance() {
+                info.current_outbound = current_outbound_display(&box_inst);
+            }
+            let mut prof = self.current_profile_name.read().clone();
+            if prof.is_empty() {
+                let wd = self.paths.read().working_dir.clone();
+                prof = get_string_setting(&wd, "lastStartRequestName").unwrap_or_default();
+            }
+            info.current_profile = prof;
+        }
+        info
+    }
+
+    pub fn select_outbound(&self, req: &SelectOutboundRequest) -> Result<HResponse, String> {
+        let Some(ss) = self.started_service.read().clone() else {
+            return Err("service not started".to_string());
+        };
+        ss.select_outbound(&req.group_tag, &req.outbound_tag)?;
+        Ok(HResponse {
+            code: ResponseCode::Ok as i32,
+            message: String::new(),
+        })
+    }
+
+    pub async fn url_test(&self, req: &UrlTestRequest) -> Result<HResponse, String> {
+        let Some(box_inst) = self.box_instance() else {
+            return Err("service not started".to_string());
+        };
+        let om = box_inst.outbound_manager();
+        let mon = Arc::clone(box_inst.monitoring());
+        let mut tags: Vec<String> = if !req.tags.is_empty() {
+            req.tags.clone()
+        } else if !req.tag.is_empty() {
+            if let Some(ob) = om.outbound(&req.tag) {
+                if let Some(grp) = ob.as_group() {
+                    grp.all_members()
+                } else {
+                    vec![req.tag.clone()]
+                }
+            } else {
+                vec![req.tag.clone()]
+            }
+        } else {
+            om.outbounds()
+                .into_iter()
+                .filter(|o| o.as_group().is_none())
+                .map(|o| o.tag().to_string())
+                .collect()
+        };
+        tags.dedup();
+
+        let targets: Vec<Arc<dyn Outbound>> =
+            tags.into_iter().filter_map(|t| om.outbound(&t)).collect();
+        let cancel = self.run_cancel.lock().clone();
+        tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut handles = Vec::new();
+            for ob in targets {
+                let sem_c = Arc::clone(&sem);
+                let mon_c = Arc::clone(&mon);
+                let tok = cancel.clone();
+                handles.push(tokio::spawn(async move {
+                    let Ok(_p) = sem_c.acquire().await else {
+                        return;
+                    };
+                    let _ = mon_c.url_test_outbound(&tok, &ob, None).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        Ok(HResponse {
+            code: ResponseCode::Ok as i32,
+            message: String::new(),
+        })
+    }
+
+    pub async fn url_test_active(&self) -> Result<HResponse, String> {
+        let Some(box_inst) = self.box_instance() else {
+            return Err("service not started".to_string());
+        };
+        let active = resolve_active_outbound(&box_inst, OUTBOUND_SELECT_TAG);
+        self.url_test(&UrlTestRequest {
+            tag: active,
+            tags: Vec::new(),
+        })
+        .await
+    }
+
+    pub fn trigger_speed_test(
+        &self,
+        dir: SpeedDirection,
+        req: &SpeedTestRequest,
+    ) -> Result<HResponse, String> {
+        let Some(box_inst) = self.box_instance() else {
+            return Err("the core is not running".to_string());
+        };
+        let om = box_inst.outbound_manager();
+        let target_tag = if req.tag.is_empty() {
+            resolve_active_outbound(&box_inst, OUTBOUND_SELECT_TAG)
+        } else {
+            req.tag.clone()
+        };
+        let Some(root_ob) = om.outbound(&target_tag) else {
+            return Err(format!("outbound not found: {target_tag}"));
+        };
+        let mut targets = Vec::new();
+        if let Some(grp) = root_ob.as_group() {
+            for m in grp.all_members() {
+                if let Some(mob) = om.outbound(&m) {
+                    if mob.as_group().is_none() {
+                        targets.push((m, mob));
+                    }
+                }
+            }
+        } else {
+            targets.push((target_tag, root_ob));
+        }
+        let cancel = self.run_cancel.lock().clone();
+        self.speed_mgr.spawn_batch(dir, targets, req.size, cancel);
+        Ok(HResponse {
+            code: ResponseCode::Ok as i32,
+            message: String::new(),
+        })
+    }
+
+    pub fn snapshot_outbounds(&self, only_main: bool) -> Option<OutboundGroupList> {
+        let box_inst = self.box_instance()?;
+        Some(build_outbound_group_list(&box_inst, &self.speed_mgr, only_main))
+    }
+
+    pub fn get_lan_ip(&self) -> String {
+        find_lan_ip().unwrap_or_default()
+    }
+
+    pub fn list_crash_reports(&self) -> CrashReportList {
+        let wd = self.paths.read().working_dir.clone();
+        let reports = list_crash_reports(&wd, None)
+            .into_iter()
+            .map(|e| CrashReport {
+                name: e.name,
+                crashed_at: e.crashed_at,
+                source: e.source,
+                is_crash: e.is_crash,
+            })
+            .collect();
+        CrashReportList { reports }
+    }
+
+    pub fn export_diagnostics(
+        &self,
+        req: &ExportDiagnosticsRequest,
+    ) -> Result<ExportDiagnosticsResponse, String> {
+        let (wd, td, mode) = {
+            let p = self.paths.read();
+            (
+                p.working_dir.clone(),
+                p.temp_dir.clone(),
+                setup_mode_name(p.setup_mode).to_string(),
+            )
+        };
+        let generic_files: BTreeMap<String, Vec<u8>> = req
+            .generic_files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let extra_files: BTreeMap<String, Vec<u8>> = req
+            .extra_files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let net_val = serde_json::to_value(host_interfaces_summary()).unwrap_or(serde_json::Value::Null);
+        let input = ExportDiagnosticsParams {
+            working_path: wd,
+            temp_path: td,
+            destination_path: req.destination_path.clone(),
+            inline: req.inline,
+            generic_files,
+            extra_files,
+            mode,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            core_version: core_version().to_string(),
+            core_commit: core_commit().to_string(),
+            go_version: libbox::runtime_version(),
+            core_state: format!("{:?}", self.current_state()),
+            network_diagnostics: net_val,
+            live_crash_files: Some(default_live_crash_files()),
+        };
+        let (zip_path, encrypted) = export_diagnostics(&input)?;
+        let content = if req.inline {
+            fs::read(&zip_path).map_err(|e| format!("read diagnostics zip: {e}"))?
+        } else {
+            Vec::new()
+        };
+        Ok(ExportDiagnosticsResponse {
+            path: zip_path,
+            content,
+            encrypted,
+        })
+    }
+
+    pub fn pause(&self) {
+        if let Some(ss) = self.started_service.read().as_ref() {
+            ss.pause();
+        }
+    }
+
+    pub fn wake(&self) {
+        if let Some(ss) = self.started_service.read().as_ref() {
+            ss.wake();
+        }
+    }
+
+    pub fn close_mode(self: &Arc<Self>, mode: SetupMode) {
+        if let Some(tok) = self.grpc_servers.lock().remove(&(mode as i32)) {
+            tok.cancel();
+        }
+        let mgr = Arc::clone(self);
+        let _ = self.rt.block_on(async move { mgr.stop_service_wait().await });
+    }
+}
+
+pub async fn parse_and_validate_profile(
+    raw_bytes: &[u8],
+    hopt: &HiddifyOptions,
+) -> Result<String, String> {
+    let plan = parse_profile(
+        raw_bytes,
+        hopt.use_xray_core_when_possible,
+        hopt.enable_full_config,
+    );
+    if let Some(fatal) = plan.fatal_error {
+        return Err(fatal);
+    }
+    let mut last_err = plan
+        .singbox_error
+        .unwrap_or_else(|| "unable to parse profile".to_string());
+    for cand in plan.candidates {
+        if let Some(err) = cand.error {
+            last_err = err;
+            if cand.terminal {
+                break;
+            }
+            continue;
+        }
+        if let Some(json_str) = cand.singbox_json {
+            match libbox::check_config(&json_str).await {
+                Ok(()) => return Ok(json_str),
+                Err(e) => {
+                    last_err = format!("{}: {e}", cand.parser);
+                    if cand.terminal {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn setup_mode_name(mode: SetupMode) -> &'static str {
+    match mode {
+        SetupMode::Old => "OLD",
+        SetupMode::GrpcNormal => "GRPC_NORMAL",
+        SetupMode::GrpcBackground => "GRPC_BACKGROUND",
+        SetupMode::GrpcNormalInsecure => "GRPC_NORMAL_INSECURE",
+        SetupMode::GrpcBackgroundInsecure => "GRPC_BACKGROUND_INSECURE",
+    }
+}
+
+fn make_working_relative(working_dir: &Path, path: &str) -> String {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return path.to_string();
+    }
+    if let Ok(rel) = p.strip_prefix(working_dir) {
+        return rel.to_string_lossy().into_owned();
+    }
+    path.to_string()
+}
+
+fn resolve_in_working_dir(working_dir: &Path, path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return working_dir.join(p).to_string_lossy().into_owned();
+    }
+    if p.exists() {
+        return path.to_string();
+    }
+    if let Some(base_name) = working_dir.file_name().and_then(|s| s.to_str()) {
+        let marker = format!(
+            "{}{base_name}{}",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        );
+        if let Some(idx) = path.rfind(&marker) {
+            let moved = working_dir.join(&path[idx + marker.len()..]);
+            if moved.exists() {
+                return moved.to_string_lossy().into_owned();
+            }
+        }
+    }
+    path.to_string()
+}
+
+static DAEMON_STDERR_PINNED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pin_daemon_stderr_to_file(log_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if std::env::var_os("RUST_TEST_THREADS").is_some() {
+            return;
+        }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path) {
+            unsafe {
+                let _ = libc::fchmod(file.as_raw_fd(), 0o644);
+                let _ = libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
+            }
+            DAEMON_STDERR_PINNED.store(true, Ordering::Release);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = log_path;
+    }
+}
+
+pub(crate) fn redirect_stderr_to_file(log_path: &Path) {
+    if DAEMON_STDERR_PINNED.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // Skip redirecting stderr during `cargo test` so test failure output remains visible
+        if std::env::var_os("RUST_TEST_THREADS").is_some() {
+            return;
+        }
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            unsafe {
+                let _ = libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = log_path;
+    }
+}

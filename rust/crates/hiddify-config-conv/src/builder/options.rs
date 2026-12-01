@@ -446,6 +446,7 @@ impl HiddifyOptions {
                 serde_json::from_str(trimmed).map_err(|e| format!("parse hiddify options: {e}"))?;
             merge_json(&mut base, patch);
         }
+        prune_null_fields(&mut base, true);
         serde_json::from_value(base).map_err(|e| format!("decode hiddify options: {e}"))
     }
 }
@@ -454,6 +455,11 @@ fn merge_json(base: &mut Value, patch: Value) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
             for (k, v) in p {
+                if v.is_null() {
+                    // Preserve default values when caller emits explicit JSON `null`
+                    // (e.g. Dart `SingboxConfigOption.toJson()` nullable fields).
+                    continue;
+                }
                 match b.get_mut(&k) {
                     Some(existing) if existing.is_object() && v.is_object() => {
                         merge_json(existing, v);
@@ -464,7 +470,29 @@ fn merge_json(base: &mut Value, patch: Value) {
                 }
             }
         }
+        (_, Value::Null) => {}
         (b, p) => *b = p,
+    }
+}
+
+fn prune_null_fields(val: &mut Value, is_root: bool) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for (k, v) in map.iter_mut() {
+                if is_root && k == "route-rule" {
+                    continue;
+                }
+                prune_null_fields(v, false);
+            }
+        }
+        Value::Array(arr) => {
+            arr.retain(|v| !v.is_null());
+            for item in arr.iter_mut() {
+                prune_null_fields(item, false);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -896,5 +924,118 @@ mod tests {
             client_dns_strategy(DomainStrategy::PreferIPv6, DomainStrategy::IPv4Only),
             DomainStrategy::PreferIPv6
         );
+    }
+
+    #[test]
+    fn test_dart_singbox_config_option_json_with_nulls() {
+        let dart_json = r#"{
+            "region": "other",
+            "balancer-strategy": "round-robin",
+            "default-proxy": "balance",
+            "use-system-tls-engine": true,
+            "execute-config-as-is": false,
+            "log-level": "warn",
+            "log-level-until": null,
+            "log-level-after": null,
+            "resolve-destination": false,
+            "ipv6-mode": "ipv4_only",
+            "remote-dns-address": "1.1.1.1",
+            "remote-dns-domain-strategy": "",
+            "direct-dns-address": "1.1.1.1",
+            "direct-dns-domain-strategy": "",
+            "mixed-port": 12334,
+            "tproxy-port": 12335,
+            "direct-port": 12337,
+            "redirect-port": 12336,
+            "enable-mixed-port": true,
+            "enable-tproxy-port": false,
+            "enable-direct-port": false,
+            "enable-redirect-port": false,
+            "tun-implementation": "sing15",
+            "mtu": 9000,
+            "strict-route": true,
+            "connection-test-url": "http://cp.cloudflare.com/",
+            "ipinfo-url": null,
+            "keep-top": -1,
+            "keep-top-quick": false,
+            "keep-top-countries": [],
+            "keep-top-pinned": [],
+            "keep-tags": [],
+            "url-test-interval": 600,
+            "enable-clash-api": true,
+            "clash-api-port": 16756,
+            "enable-tun": false,
+            "router-mode": false,
+            "set-system-proxy": false,
+            "allow-connection-from-lan": false,
+            "lan-sharing-password": "",
+            "lan-sharing-port": 12338,
+            "local-proxy-auth": false,
+            "local-proxy-in-vpn": false,
+            "enable-fake-dns": false,
+            "independent-dns-cache": false,
+            "route-rule": {},
+            "tls-tricks": {
+                "enable-fragment": false,
+                "fragment-size": "10-100",
+                "fragment-sleep": "50-200",
+                "mixed-sni-case": false,
+                "enable-padding": false,
+                "padding-size": "1200-1500"
+            },
+            "chain-status": "off",
+            "extra-security": {
+                "mode": "warp",
+                "warp": {
+                    "license-key": "",
+                    "endpoint": "profile",
+                    "clean-ip": "",
+                    "clean-port": 0,
+                    "mtu": 0,
+                    "masque": null,
+                    "awg": null
+                },
+                "psiphon": {
+                    "region": "AUTO",
+                    "conduit-pairing-id": ""
+                },
+                "profile": {
+                    "id": null
+                }
+            },
+            "unblocker": {
+                "mode": "warp",
+                "warp": {
+                    "license-key": "",
+                    "endpoint": "scan",
+                    "clean-ip": "",
+                    "clean-port": 0,
+                    "mtu": 0,
+                    "scanner": null,
+                    "masque": null,
+                    "awg": null,
+                    "noise": "",
+                    "noise-size": "",
+                    "noise-delay": "",
+                    "noise-mode": "none"
+                },
+                "psiphon": {
+                    "region": "AUTO",
+                    "conduit-pairing-id": ""
+                },
+                "profile": {
+                    "id": null
+                }
+            }
+        }"#;
+
+        let parsed = HiddifyOptions::from_json_with_defaults(dart_json)
+            .expect("Dart SingboxConfigOption JSON with nulls must parse cleanly");
+        assert_eq!(parsed.log_level_until, "");
+        assert_eq!(parsed.log_level_after, "");
+        assert_eq!(parsed.ipinfo_url, "");
+        assert_eq!(parsed.log_file, "data/box.log");
+        assert!(parsed.extra_security.profile.id.is_none());
+        assert!(parsed.unblocker.warp.scanner.is_none());
     }
 }
