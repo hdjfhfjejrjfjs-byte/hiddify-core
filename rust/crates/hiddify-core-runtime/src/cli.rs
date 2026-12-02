@@ -66,17 +66,11 @@ pub fn parse_cli(raw_args: &[String]) -> Result<(), String> {
     match cmd {
         "core" => {
             let code = run_core_cmd(&args[1..]);
-            if code != 0 {
-                std::process::exit(code);
-            }
-            Ok(())
+            std::process::exit(code);
         }
         "core-service" => {
             let code = run_core_service_cmd(&args[1..]);
-            if code != 0 {
-                std::process::exit(code);
-            }
-            Ok(())
+            std::process::exit(code);
         }
         "admin_bgservice" | "tunnel" | "--tunnel" => run_admin_bg_cmd(&args),
         "version" => run_version_cmd(&args[1..]),

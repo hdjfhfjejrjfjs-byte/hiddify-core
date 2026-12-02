@@ -290,6 +290,9 @@ impl CoreGrpcService {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             let mut mon_rx = mgr.box_instance().map(|b| b.monitoring().subscribe());
+            let mut sel_rx = mgr
+                .box_instance()
+                .map(|b| b.monitoring().subscribe_selection());
 
             loop {
                 let triggered = tokio::select! {
@@ -298,10 +301,29 @@ impl CoreGrpcService {
                         match res {
                             Ok(_) => {
                                 mon_rx = mgr.box_instance().map(|b| b.monitoring().subscribe());
+                                sel_rx = mgr.box_instance().map(|b| b.monitoring().subscribe_selection());
                                 true
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => true,
                             Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    // Selection changes flush immediately with zero debounce (`flushSelectionEvents` parity)
+                    sel_closed = async {
+                        if let Some(ref mut srx) = sel_rx {
+                            matches!(srx.recv().await, Err(broadcast::error::RecvError::Closed))
+                        } else {
+                            std::future::pending::<bool>().await
+                        }
+                    } => {
+                        if sel_closed {
+                            sel_rx = None;
+                            false
+                        } else {
+                            if let Some(ref mut srx) = sel_rx {
+                                while srx.try_recv().is_ok() {}
+                            }
+                            true
                         }
                     }
                     res = speed_rx.recv() => {
@@ -310,19 +332,38 @@ impl CoreGrpcService {
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                    _ = async {
+                    mon_closed = async {
                         if let Some(ref mut mrx) = mon_rx {
-                            let _ = mrx.recv().await;
+                            matches!(mrx.recv().await, Err(broadcast::error::RecvError::Closed))
                         } else {
-                            std::future::pending::<()>().await;
+                            std::future::pending::<bool>().await
                         }
                     } => {
-                        // Coalesce bursts of ping updates over a 300ms window
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        if let Some(ref mut mrx) = mon_rx {
-                            while mrx.try_recv().is_ok() {}
+                        if mon_closed {
+                            mon_rx = None;
+                            false
+                        } else {
+                            // Coalesce bursts of ping updates over a 150ms window unless a selection event arrives
+                            let inner_sel_closed = tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(150)) => false,
+                                closed = async {
+                                    if let Some(ref mut srx) = sel_rx {
+                                        matches!(srx.recv().await, Err(broadcast::error::RecvError::Closed))
+                                    } else {
+                                        std::future::pending::<bool>().await
+                                    }
+                                } => closed,
+                            };
+                            if inner_sel_closed {
+                                sel_rx = None;
+                            } else if let Some(ref mut srx) = sel_rx {
+                                while srx.try_recv().is_ok() {}
+                            }
+                            if let Some(ref mut mrx) = mon_rx {
+                                while mrx.try_recv().is_ok() {}
+                            }
+                            true
                         }
-                        true
                     }
                     _ = ticker.tick() => true,
                 };
@@ -333,7 +374,7 @@ impl CoreGrpcService {
                 let Some(snap) = mgr.snapshot_outbounds(only_main) else {
                     continue;
                 };
-                if only_main && last_sent.as_ref() == Some(&snap) {
+                if last_sent.as_ref() == Some(&snap) {
                     continue;
                 }
                 last_sent = Some(snap.clone());
@@ -656,15 +697,29 @@ impl Core for CoreGrpcService {
         request: Request<LogRequest>,
     ) -> Result<Response<Self::LogListenerStream>, Status> {
         let min_level = request.into_inner().level;
-        let mut sub = self.mgr.log_tx.subscribe();
-        let initial: Vec<LogMessage> = self
-            .mgr
-            .log_ring
-            .lock()
-            .iter()
-            .filter(|m| m.level >= min_level)
-            .cloned()
-            .collect();
+        let mgr = Arc::clone(&self.mgr);
+        let mut sub = mgr.log_tx.subscribe();
+        let last_seen = mgr
+            .log_streamed_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut max_replayed = last_seen;
+        let initial: Vec<LogMessage> = {
+            let ring = mgr.log_ring.lock();
+            let mut out = Vec::new();
+            for (seq, m) in ring.iter() {
+                if *seq > last_seen {
+                    max_replayed = max_replayed.max(*seq);
+                    if m.level >= min_level {
+                        out.push(m.clone());
+                    }
+                }
+            }
+            out
+        };
+        if max_replayed > last_seen {
+            mgr.log_streamed_seq
+                .fetch_max(max_replayed, std::sync::atomic::Ordering::AcqRel);
+        }
 
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
@@ -682,8 +737,10 @@ impl Core for CoreGrpcService {
                     _ = tx.closed() => break,
                     res = sub.recv() => {
                         match res {
-                            Ok(msg) => {
-                                if msg.level < min_level {
+                            Ok((seq, msg)) => {
+                                mgr.log_streamed_seq
+                                    .fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+                                if seq <= max_replayed || msg.level < min_level {
                                     continue;
                                 }
                                 let urgent = msg.level >= LogLevel::Warning as i32;

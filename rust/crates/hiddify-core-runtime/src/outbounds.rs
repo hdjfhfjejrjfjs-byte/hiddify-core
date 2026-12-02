@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use hiddify_config_conv::builder::chain::{is_chain_extra_security_tag, is_chain_unblocker_tag};
 use prost_types::Timestamp;
 use sing_box::Box as SingBox;
 use sing_box_common::adapter::{Outbound, OutboundGroup as AdapterGroup, ProxyStatus};
 use sing_box_common::monitoring::URLTestHistory;
-use sing_box_option::constant::{TYPE_BALANCER, TYPE_SELECTOR};
+use sing_box_option::constant::TYPE_SELECTOR;
 use sing_box_option::security::{endpoint_specific_insecure_reason, outbound_insecure_reason};
 
 use crate::proto::hcore::{IpInfo, OutboundGroup, OutboundGroupList, OutboundInfo, Status};
@@ -21,8 +22,10 @@ pub fn trim_tag_name(tag: &str) -> String {
         .to_string()
 }
 
-fn is_chain_tag(tag: &str) -> bool {
-    tag.starts_with("§chain-extra-security")
+pub fn is_chain_tag(tag: &str) -> bool {
+    is_chain_extra_security_tag(tag)
+        || is_chain_unblocker_tag(tag)
+        || tag.starts_with("§chain-extra-security")
         || tag.starts_with("§chain-unblocker")
         || tag.contains("§chain")
 }
@@ -56,7 +59,7 @@ pub fn resolve_active_outbound(box_inst: &SingBox, start_tag: &str) -> String {
             let mut best_delay = u16::MAX;
             for m in grp.all_members() {
                 if let Some(h) = mon.history(&m) {
-                    if h.delay_ms > 0 && h.error.is_none() && h.delay_ms < best_delay {
+                    if h.is_alive() && h.delay_ms < best_delay {
                         best_delay = h.delay_ms;
                         best = m;
                     }
@@ -87,16 +90,18 @@ pub fn current_outbound_display(box_inst: &SingBox) -> String {
     let mut display = trim_tag_name(&current);
     if let Some(inner_ob) = om.outbound(&current) {
         if let Some(inner_grp) = inner_ob.as_group() {
-            let via = inner_grp.now_selected();
-            if !via.is_empty() {
-                display = format!("{display}→{}", trim_tag_name(&via));
+            if !inner_grp.is_spreading_balancer() {
+                let via = inner_grp.now_selected();
+                if !via.is_empty() {
+                    display = format!("{display}→{}", trim_tag_name(&via));
+                }
             }
         }
     }
     display
 }
 
-fn find_chain_hop(box_inst: &SingBox) -> Option<String> {
+pub fn find_chain_hop(box_inst: &SingBox) -> Option<String> {
     let om = box_inst.outbound_manager();
     let mut tags = Vec::new();
     let mut members = HashSet::new();
@@ -122,14 +127,28 @@ fn find_chain_hop(box_inst: &SingBox) -> Option<String> {
             let Some(grp) = ob.as_group() else {
                 return Some(tag);
             };
-            let next = grp.now_selected();
+            let mut next = grp.now_selected();
             if next.is_empty() {
+                next = grp.all_members().into_iter().next().unwrap_or_default();
+            }
+            if next.is_empty() || next == tag {
                 break;
             }
             tag = next;
         }
     }
     None
+}
+
+pub fn collect_chain_leaf_hops(box_inst: &SingBox) -> Vec<String> {
+    let om = box_inst.outbound_manager();
+    let mut hops = Vec::new();
+    for ob in om.outbounds() {
+        if is_chain_tag(ob.tag()) && ob.as_group().is_none() {
+            hops.push(ob.tag().to_string());
+        }
+    }
+    hops
 }
 
 fn extract_host_port_insecure(
@@ -225,18 +244,22 @@ pub fn build_outbound_group_list(
         let grp_opt: Option<&dyn AdapterGroup> = ob.as_group();
         let is_group = grp_opt.is_some();
         let group_selected_tag = grp_opt.map(|g| g.now_selected());
-        let real_leaf = if is_group {
-            let leaf = resolve_active_outbound(box_inst, tag);
-            if leaf != tag && !leaf.is_empty() {
-                Some(trim_tag_name(&leaf))
+        let group_selected_tag_display = if let Some(grp) = grp_opt {
+            if grp.is_spreading_balancer() {
+                grp.balancer_strategy_name().map(str::to_string)
             } else {
-                None
+                let leaf = resolve_active_outbound(box_inst, tag);
+                if leaf != tag && !leaf.is_empty() {
+                    Some(trim_tag_name(&leaf))
+                } else {
+                    None
+                }
             }
         } else {
             None
         };
 
-        let effective_hist_tag = if is_group && ob.outbound_type() == TYPE_BALANCER {
+        let effective_hist_tag = if is_group {
             resolve_active_outbound(box_inst, tag)
         } else {
             tag.to_string()
@@ -262,13 +285,29 @@ pub fn build_outbound_group_list(
             }
             url_test_delay = i32::from(h.delay_ms);
             sort_delay = url_test_delay;
-            if let Some(ref e) = h.error {
+            if h.is_from_cache {
+                url_test_delay = 0;
+            } else if let Some(ref e) = h.error {
                 error = e.clone();
             }
-            if h.exit_ip.is_some() || !h.country_code.is_empty() {
+            if let Some(ref info) = h.ip_info {
+                ipinfo = Some(IpInfo {
+                    ip: info.ip.clone(),
+                    country_code: info.country_code.clone(),
+                    region: info.region.clone(),
+                    city: info.city.clone(),
+                    asn: info.asn,
+                    org: info.org.clone(),
+                    latitude: info.latitude,
+                    longitude: info.longitude,
+                    postal_code: info.postal_code.clone(),
+                    from_cache: info.from_cache,
+                });
+            } else if h.exit_ip.is_some() || !h.country_code.is_empty() {
                 ipinfo = Some(IpInfo {
                     ip: h.exit_ip.map(|ip| ip.to_string()).unwrap_or_default(),
                     country_code: h.country_code.clone(),
+                    from_cache: h.is_from_cache,
                     ..Default::default()
                 });
             }
@@ -307,7 +346,7 @@ pub fn build_outbound_group_list(
             is_selected: false,
             is_group,
             group_selected_tag,
-            group_selected_tag_display: real_leaf,
+            group_selected_tag_display,
             is_secure,
             is_visible: !tag.contains("§hide§"),
             port,
@@ -339,8 +378,11 @@ pub fn build_outbound_group_list(
             continue;
         };
         let mut selected_tag = grp.now_selected();
-        if ob.outbound_type() == TYPE_BALANCER && selected_tag.is_empty() {
-            selected_tag = resolve_active_outbound(box_inst, ob.tag());
+        if selected_tag.is_empty() {
+            let resolved = resolve_active_outbound(box_inst, ob.tag());
+            if resolved != ob.tag() {
+                selected_tag = resolved;
+            }
         }
         let mut items = Vec::new();
         for member_tag in grp.all_members() {
@@ -376,5 +418,59 @@ pub fn build_outbound_group_list(
     OutboundGroupList {
         items: groups,
         chain_hop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sing_box_option::Options;
+
+    #[test]
+    fn chain_tag_matches_real_extra_security_and_unblocker_tags() {
+        assert!(is_chain_tag("🔒 Extra Security · WARP · Auto §hide§"));
+        assert!(is_chain_tag("🔒 Extra Security · Psiphon §hide§"));
+        assert!(is_chain_tag("🔒 Extra Security · Selectable §hide§"));
+        assert!(is_chain_tag("🔓 Unblocker · Psiphon §hide§"));
+        assert!(!is_chain_tag("select"));
+        assert!(!is_chain_tag("auto"));
+        assert_eq!(
+            trim_tag_name("🔒 Extra Security · WARP · Auto §hide§"),
+            "🔒 Extra Security · WARP · Auto"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_chain_hop_resolves_warp_and_psiphon_hops() {
+        let warp_cfg = r#"{
+            "endpoints": [
+                {
+                    "type": "warp",
+                    "tag": "🔒 Extra Security · WARP · Auto §hide§",
+                    "detour": "select",
+                    "mode": "auto"
+                }
+            ],
+            "outbounds": [
+                { "type": "socks", "tag": "node-1", "server": "127.0.0.1", "server_port": 1080 },
+                { "type": "selector", "tag": "select", "outbounds": ["node-1"], "default": "node-1" },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "🔒 Extra Security · WARP · Auto §hide§" }
+        }"#;
+        let opts = Options::from_jsonc_str(warp_cfg).expect("parse warp options");
+        let b = SingBox::new(opts).expect("build warp SingBox");
+        assert_eq!(
+            find_chain_hop(&b).as_deref(),
+            Some("🔒 Extra Security · WARP · Auto §hide§")
+        );
+        assert_eq!(
+            collect_chain_leaf_hops(&b),
+            vec!["🔒 Extra Security · WARP · Auto §hide§".to_string()]
+        );
+        let main_list = build_outbound_group_list(&b, &SpeedTestManager::new(), true);
+        let hop = main_list.chain_hop.expect("chain_hop populated");
+        assert_eq!(hop.tag, "🔒 Extra Security · WARP · Auto §hide§");
+        assert_eq!(hop.tag_display, "🔒 Extra Security · WARP · Auto");
     }
 }
