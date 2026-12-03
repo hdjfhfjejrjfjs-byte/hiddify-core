@@ -34,4 +34,5 @@ node_modules
 /build
 /archive/
 
-
+# Standardized OS & build hygiene
+._*
