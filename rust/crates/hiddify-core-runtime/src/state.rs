@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -83,6 +84,10 @@ pub struct CoreManager {
     pub mtls: MtlsState,
     pub paths: RwLock<CorePaths>,
     pub hiddify_options: RwLock<HiddifyOptions>,
+    pub log_level: AtomicI32,
+    pub setup_debug: AtomicBool,
+    pub log_level_gen: AtomicU64,
+    pub log_level_timer: Mutex<Option<JoinHandle<()>>>,
     pub core_state: AtomicI32,
     pub last_core_info: RwLock<CoreInfoResponse>,
     pub core_info_tx: broadcast::Sender<CoreInfoResponse>,
@@ -123,11 +128,17 @@ pub fn global_core() -> &'static Arc<CoreManager> {
             .expect("initialize hiddify-core tokio runtime");
         let (core_info_tx, _) = broadcast::channel(128);
         let (log_tx, _) = broadcast::channel(1024);
+        let default_hopt = HiddifyOptions::default_hiddify_options();
+        let initial_log_level = core_log_level(&default_hopt.log_level) as i32;
         let mgr = Arc::new(CoreManager {
             rt,
             mtls: MtlsState::new(),
             paths: RwLock::new(CorePaths::default()),
-            hiddify_options: RwLock::new(HiddifyOptions::default_hiddify_options()),
+            hiddify_options: RwLock::new(default_hopt),
+            log_level: AtomicI32::new(initial_log_level),
+            setup_debug: AtomicBool::new(false),
+            log_level_gen: AtomicU64::new(0),
+            log_level_timer: Mutex::new(None),
             core_state: AtomicI32::new(CoreStates::Stopped as i32),
             last_core_info: RwLock::new(CoreInfoResponse {
                 core_state: CoreStates::Stopped as i32,
@@ -192,7 +203,61 @@ pub fn core_version() -> &'static str {
     env!("HIDDIFY_EMBED_VERSION")
 }
 
+/// Maps `HiddifyOptions.log_level` string to `LogLevel` (`v2/hcore/log_level_until.go:coreLogLevel` parity).
+/// The core has no separate `panic` level; `fatal` is the nearest.
+pub fn core_log_level(name: &str) -> LogLevel {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "trace" => LogLevel::Trace,
+        "debug" => LogLevel::Debug,
+        "info" => LogLevel::Info,
+        "warn" | "warning" => LogLevel::Warning,
+        "error" => LogLevel::Error,
+        "fatal" | "panic" => LogLevel::Fatal,
+        _ => LogLevel::Info,
+    }
+}
+
+fn parse_rfc3339_system_time(raw: &str) -> Result<SystemTime, String> {
+    let ts = Timestamp::from_str(raw.trim()).map_err(|e| e.to_string())?;
+    if ts.seconds >= 0 {
+        let nanos = ts.nanos.max(0) as u32;
+        UNIX_EPOCH
+            .checked_add(Duration::new(ts.seconds as u64, nanos))
+            .ok_or_else(|| "timestamp overflow".to_string())
+    } else {
+        let abs_secs = (-ts.seconds) as u64;
+        let nanos = ts.nanos.max(0) as u32;
+        let sub = if nanos > 0 {
+            Duration::new(abs_secs - 1, 1_000_000_000 - nanos)
+        } else {
+            Duration::from_secs(abs_secs)
+        };
+        UNIX_EPOCH
+            .checked_sub(sub)
+            .ok_or_else(|| "timestamp underflow".to_string())
+    }
+}
+
 impl CoreManager {
+    pub fn current_log_level(&self) -> LogLevel {
+        LogLevel::try_from(self.log_level.load(Ordering::Acquire)).unwrap_or(LogLevel::Info)
+    }
+
+    pub fn apply_log_level(&self, name: &str) {
+        let level = core_log_level(name);
+        self.log_level.store(level as i32, Ordering::Release);
+        {
+            let mut paths = self.paths.write();
+            paths.debug = self.setup_debug.load(Ordering::Acquire)
+                || (level as i32) <= (LogLevel::Debug as i32);
+        }
+        if let Some(box_inst) = self.box_instance() {
+            if !name.is_empty() {
+                let _ = box_inst.log_factory().set_level_str(name);
+            }
+        }
+    }
+
     pub fn current_state(&self) -> CoreStates {
         CoreStates::try_from(self.core_state.load(Ordering::Acquire))
             .unwrap_or(CoreStates::Stopped)
@@ -217,6 +282,9 @@ impl CoreManager {
     }
 
     pub fn emit_log(&self, level: LogLevel, log_type: LogType, message: impl Into<String>) {
+        if (level as i32) < self.log_level.load(Ordering::Acquire) {
+            return;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -330,13 +398,15 @@ impl CoreManager {
         if let Some(p) = platform {
             *self.platform_interface.write() = Some(p);
         }
+        self.setup_debug.store(params.debug, Ordering::Release);
         {
             let mut paths = self.paths.write();
             paths.base_path = base_path.clone();
             paths.working_dir = working_dir.clone();
             paths.temp_dir = temp_dir;
             paths.setup_mode = mode;
-            paths.debug = params.debug;
+            paths.debug = params.debug
+                || (self.log_level.load(Ordering::Acquire) <= LogLevel::Debug as i32);
         }
         self.speed_mgr.set_working_dir(&working_dir);
         let _ = std::env::set_current_dir(&working_dir);
@@ -373,12 +443,19 @@ impl CoreManager {
     }
 
     pub fn change_hiddify_settings(
-        &self,
+        self: &Arc<Self>,
         req: &ChangeHiddifySettingsRequest,
         persist: bool,
     ) -> Result<CoreInfoResponse, String> {
+        if let Some(prev_timer) = self.log_level_timer.lock().take() {
+            prev_timer.abort();
+        }
+        let gen = self.log_level_gen.fetch_add(1, Ordering::AcqRel) + 1;
+
         if req.hiddify_settings_json.trim().is_empty() {
-            *self.hiddify_options.write() = HiddifyOptions::default_hiddify_options();
+            let defaults = HiddifyOptions::default_hiddify_options();
+            self.apply_log_level(&defaults.log_level);
+            *self.hiddify_options.write() = defaults;
             return Ok(self.last_core_info.read().clone());
         }
         if persist {
@@ -391,13 +468,75 @@ impl CoreManager {
                 )],
             );
         }
-        let parsed = HiddifyOptions::from_json_with_defaults(&req.hiddify_settings_json)?;
+        let mut parsed = HiddifyOptions::from_json_with_defaults(&req.hiddify_settings_json)?;
+        self.apply_log_level(&parsed.log_level);
 
-        if let Some(box_inst) = self.box_instance() {
-            if !parsed.log_level.is_empty() {
-                let _ = box_inst.log_factory().set_level_str(&parsed.log_level);
+        if !parsed.log_level_until.is_empty() && !parsed.log_level_after.is_empty() {
+            let now = SystemTime::now();
+            match parse_rfc3339_system_time(&parsed.log_level_until) {
+                Err(err) => {
+                    self.emit_log(
+                        LogLevel::Warning,
+                        LogType::Core,
+                        format!(
+                            "log level end {} unreadable, ending it now: {err}",
+                            parsed.log_level_until
+                        ),
+                    );
+                    let after = std::mem::take(&mut parsed.log_level_after);
+                    parsed.log_level_until.clear();
+                    parsed.log_level = after;
+                    self.apply_log_level(&parsed.log_level);
+                }
+                Ok(until) => match until.duration_since(now) {
+                    Err(_) => {
+                        let prev = parsed.log_level.clone();
+                        let after = std::mem::take(&mut parsed.log_level_after);
+                        parsed.log_level_until.clear();
+                        self.emit_log(
+                            LogLevel::Info,
+                            LogType::Core,
+                            format!("log level {prev} ended, back to {after}"),
+                        );
+                        parsed.log_level = after;
+                        self.apply_log_level(&parsed.log_level);
+                    }
+                    Ok(wait) => {
+                        let until_str = parsed.log_level_until.clone();
+                        let cur_lvl = parsed.log_level.clone();
+                        let after = parsed.log_level_after.clone();
+                        self.emit_log(
+                            LogLevel::Info,
+                            LogType::Core,
+                            format!("log level {cur_lvl} until {until_str}, then {after}"),
+                        );
+                        let mgr = Arc::clone(self);
+                        let handle = self.rt.spawn(async move {
+                            tokio::time::sleep(wait).await;
+                            if mgr.log_level_gen.load(Ordering::Acquire) != gen {
+                                return;
+                            }
+                            let prev = {
+                                let mut hopt = mgr.hiddify_options.write();
+                                let p = hopt.log_level.clone();
+                                hopt.log_level = after.clone();
+                                hopt.log_level_until.clear();
+                                hopt.log_level_after.clear();
+                                p
+                            };
+                            mgr.emit_log(
+                                LogLevel::Info,
+                                LogType::Core,
+                                format!("log level {prev} ended, back to {after}"),
+                            );
+                            mgr.apply_log_level(&after);
+                        });
+                        *self.log_level_timer.lock() = Some(handle);
+                    }
+                },
             }
         }
+
         *self.hiddify_options.write() = parsed;
         Ok(self.last_core_info.read().clone())
     }
@@ -1713,5 +1852,95 @@ pub(crate) fn redirect_stderr_to_file(log_path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = log_path;
+    }
+}
+
+#[cfg(test)]
+mod log_level_tests {
+    use super::*;
+
+    fn format_rfc3339_utc(t: SystemTime) -> String {
+        let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let ts = Timestamp {
+            seconds: dur.as_secs() as i64,
+            nanos: dur.subsec_nanos() as i32,
+        };
+        ts.to_string()
+    }
+
+    #[test]
+    fn test_core_log_level_panic_is_fatal() {
+        assert_eq!(core_log_level("panic"), LogLevel::Fatal);
+        assert_eq!(core_log_level("fatal"), LogLevel::Fatal);
+        assert_eq!(core_log_level("trace"), LogLevel::Trace);
+        assert_eq!(core_log_level("warn"), LogLevel::Warning);
+        assert_eq!(core_log_level("unknown"), LogLevel::Info);
+    }
+
+    #[test]
+    fn test_log_level_ends_in_the_core_and_replaced_settings_cancel_old_timer() {
+        let core = Arc::clone(global_core());
+
+        // 1. Future expiration reverts trace -> warn automatically
+        let until_future = format_rfc3339_utc(SystemTime::now() + Duration::from_millis(120));
+        core.change_hiddify_settings(
+            &ChangeHiddifySettingsRequest {
+                hiddify_settings_json: format!(
+                    r#"{{"log-level":"trace","log-level-until":"{until_future}","log-level-after":"warn"}}"#
+                ),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(core.current_log_level(), LogLevel::Trace);
+        assert!(core.paths.read().debug);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while core.current_log_level() != LogLevel::Warning && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.current_log_level(), LogLevel::Warning);
+        assert_eq!(core.hiddify_options.read().log_level, "warn");
+        assert!(core.hiddify_options.read().log_level_until.is_empty());
+
+        // 2. Already-expired timestamp reverts immediately
+        let until_past = format_rfc3339_utc(SystemTime::now() - Duration::from_secs(60));
+        core.change_hiddify_settings(
+            &ChangeHiddifySettingsRequest {
+                hiddify_settings_json: format!(
+                    r#"{{"log-level":"trace","log-level-until":"{until_past}","log-level-after":"warn"}}"#
+                ),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(core.current_log_level(), LogLevel::Warning);
+        assert_eq!(core.hiddify_options.read().log_level, "warn");
+
+        // 3. Replacing settings cancels previous timer
+        let until_short = format_rfc3339_utc(SystemTime::now() + Duration::from_millis(80));
+        core.change_hiddify_settings(
+            &ChangeHiddifySettingsRequest {
+                hiddify_settings_json: format!(
+                    r#"{{"log-level":"trace","log-level-until":"{until_short}","log-level-after":"warn"}}"#
+                ),
+            },
+            false,
+        )
+        .unwrap();
+        core.change_hiddify_settings(
+            &ChangeHiddifySettingsRequest {
+                hiddify_settings_json: r#"{"log-level":"trace"}"#.to_string(),
+            },
+            false,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(core.current_log_level(), LogLevel::Trace);
+        assert_eq!(core.hiddify_options.read().log_level, "trace");
+
+        // Cleanup back to defaults
+        core.change_hiddify_settings(&ChangeHiddifySettingsRequest::default(), false)
+            .unwrap();
     }
 }
