@@ -83,6 +83,8 @@ fn process_single_config(config: &str, _use_xray_when_possible: bool) -> Result<
         OutEnd::Outbound(protocols::shadowsocks_singbox(config)?)
     } else if config.starts_with("tuic://") {
         OutEnd::Outbound(protocols::tuic_singbox(config)?)
+    } else if config.starts_with("juicity://") {
+        OutEnd::Outbound(protocols::juicity_singbox(config)?)
     } else if config.starts_with("hysteria://") {
         OutEnd::Outbound(protocols::hysteria_singbox(config)?)
     } else if config.starts_with("hysteria2://") || config.starts_with("hy2://") {

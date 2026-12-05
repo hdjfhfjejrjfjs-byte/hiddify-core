@@ -734,6 +734,7 @@ const KNOWN_PREFIXES: &[&str] = &[
     "xvless://",
     "mierus://",
     "anytls://",
+    "juicity://",
     "masque://",
     "aether://",
     "trojan://",

@@ -533,6 +533,81 @@ pub fn tuic_singbox(tuic_url: &str) -> Result<Map<String, Value>, String> {
 }
 
 // ============================================================================
+// Juicity (juicity://uuid:password@host:port?...)
+// ============================================================================
+
+pub fn juicity_singbox(juicity_url: &str) -> Result<Map<String, Value>, String> {
+    let u = parse_url(juicity_url, 443)?;
+    let mut sni = get_one_of_default(&u.params, "", &["sni", "peer"]);
+    if sni.is_empty() && !is_ip_only(&u.hostname) {
+        sni = u.hostname.clone();
+    }
+    let insecure = to_bool(
+        &get_one_of_default(&u.params, "", &["allowinsecure", "allow_insecure", "insecure"]),
+        false,
+    );
+    let pinned = get_one_of_default(
+        &u.params,
+        "",
+        &["pinned_certchain_sha256", "pinnedcertchainsha256"],
+    );
+    let underlay = to_bool(&get_one_of_default(&u.params, "", &["underlay"]), false);
+
+    let mut tls = Map::new();
+    tls.insert("enabled".to_string(), Value::Bool(true));
+    if sni.is_empty() {
+        tls.insert("disable_sni".to_string(), Value::Bool(true));
+    } else {
+        tls.insert("server_name".to_string(), Value::String(sni));
+    }
+    if insecure {
+        tls.insert("insecure".to_string(), Value::Bool(true));
+    }
+    let alpn_raw = get_one_of_default(&u.params, "", &["alpn"]);
+    if !alpn_raw.is_empty() {
+        let alpn: Vec<String> = alpn_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !alpn.is_empty() {
+            tls.insert("alpn".to_string(), json!(alpn));
+        }
+    }
+
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::String("juicity".to_string()));
+    out.insert("tag".to_string(), Value::String(u.name.clone()));
+    u.apply_server_options(&mut out);
+    if !u.username.is_empty() {
+        out.insert("uuid".to_string(), Value::String(u.username));
+    }
+    if !u.password.is_empty() {
+        out.insert("password".to_string(), Value::String(u.password));
+    }
+    let cc = get_one_of_default(
+        &u.params,
+        "",
+        &["congestion_control", "congestioncontrol"],
+    );
+    if !cc.is_empty() {
+        out.insert("congestion_control".to_string(), Value::String(cc));
+    }
+    if !pinned.is_empty() {
+        out.insert(
+            "pinned_certchain_sha256".to_string(),
+            Value::String(pinned),
+        );
+    }
+    if underlay {
+        out.insert("underlay".to_string(), Value::Bool(true));
+    }
+    out.insert("tls".to_string(), Value::Object(tls));
+    Ok(out)
+}
+
+// ============================================================================
 // AnyTLS (anytls.go)
 // ============================================================================
 
@@ -1094,4 +1169,40 @@ pub fn tor_singbox(url: &str) -> Result<Map<String, Value>, String> {
     out.insert("type".to_string(), Value::String("tor".to_string()));
     out.insert("tag".to_string(), Value::String(u.name));
     Ok(out)
+}
+
+#[cfg(test)]
+mod juicity_tests {
+    use super::juicity_singbox;
+
+    #[test]
+    fn test_juicity_link_parsing() {
+        let link = "juicity://11111111-2222-3333-4444-555555555555:secret@example.com:8443?congestion_control=bbr&sni=cdn.example.com&allow_insecure=1&pinned_certchain_sha256=abc123&underlay=1#JP-Juicity";
+        let out = juicity_singbox(link).expect("parse juicity");
+        assert_eq!(out.get("type").and_then(|v| v.as_str()), Some("juicity"));
+        assert_eq!(out.get("tag").and_then(|v| v.as_str()), Some("JP-Juicity"));
+        assert_eq!(out.get("server").and_then(|v| v.as_str()), Some("example.com"));
+        assert_eq!(out.get("server_port").and_then(|v| v.as_u64()), Some(8443));
+        assert_eq!(
+            out.get("uuid").and_then(|v| v.as_str()),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(out.get("password").and_then(|v| v.as_str()), Some("secret"));
+        assert_eq!(
+            out.get("congestion_control").and_then(|v| v.as_str()),
+            Some("bbr")
+        );
+        assert_eq!(
+            out.get("pinned_certchain_sha256").and_then(|v| v.as_str()),
+            Some("abc123")
+        );
+        assert_eq!(out.get("underlay").and_then(|v| v.as_bool()), Some(true));
+        let tls = out.get("tls").and_then(|v| v.as_object()).expect("tls");
+        assert_eq!(tls.get("enabled").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            tls.get("server_name").and_then(|v| v.as_str()),
+            Some("cdn.example.com")
+        );
+        assert_eq!(tls.get("insecure").and_then(|v| v.as_bool()), Some(true));
+    }
 }

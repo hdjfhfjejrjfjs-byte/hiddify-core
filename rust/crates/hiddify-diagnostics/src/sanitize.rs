@@ -67,7 +67,7 @@ fn scrubbers() -> &'static ReportScrubbers {
     SCRUBBERS.get_or_init(|| ReportScrubbers {
         rules: vec![
             (
-                Regex::new(r#"(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5?|hysteria2?|hy2|tuic|wireguard|wg|awg|warp|mieru|naive|anytls|shadowtls|sdns|ssh|sudoku)://[^\s"'<>]+"#).unwrap(),
+                Regex::new(r#"(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5?|hysteria2?|hy2|tuic|juicity|wireguard|wg|awg|warp|mieru|naive|anytls|shadowtls|sdns|ssh|sudoku)://[^\s"'<>]+"#).unwrap(),
                 "<link>",
             ),
             (

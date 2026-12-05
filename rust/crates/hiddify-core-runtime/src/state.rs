@@ -1052,6 +1052,12 @@ impl CoreManager {
                 Some(h) if h.is_alive() => {
                     return CoreStates::Started;
                 }
+                // Flag-emoji cached seeds (`is_from_cache && delay_ms == 0`) and staged
+                // tentative misses (`tentative == true`) mean the probe is still in progress
+                // rather than confirmed dead (`ed1cfac82`, `32eba1293`, `491e27a95`).
+                Some(h) if h.tentative || (h.is_from_cache && h.delay_ms == 0) => {
+                    any_pending = true;
+                }
                 Some(_) => {}
                 None => {
                     any_pending = true;

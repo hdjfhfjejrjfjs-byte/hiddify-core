@@ -21,6 +21,7 @@ const LAZY_OUTBOUND_TYPES: &[&str] = &[
     "hysteria",
     "hysteria2",
     "tuic",
+    "juicity",
     "anytls",
     "shadowtls",
     "ssh",
