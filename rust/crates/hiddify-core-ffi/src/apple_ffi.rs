@@ -552,6 +552,8 @@ pub struct HiddifyMobileSetupOptions {
     pub fix_android_stack: bool,
     pub memory_limit: i64,
     pub low_memory: bool,
+    pub app_version: *const c_char,
+    pub app_marketing_version: *const c_char,
 }
 
 #[no_mangle]
@@ -567,6 +569,10 @@ pub unsafe extern "C" fn hiddify_apple_mobile_setup(
         let o = &*opts;
         let mgr = global_core();
         mgr.set_device_memory(o.memory_limit, o.low_memory);
+        mgr.set_app_version(
+            c_str_to_string(o.app_version),
+            c_str_to_string(o.app_marketing_version),
+        );
         let req = SetupRequest {
             base_path: c_str_to_string(o.base_path),
             working_dir: c_str_to_string(o.working_dir),
@@ -585,6 +591,13 @@ pub unsafe extern "C" fn hiddify_apple_mobile_setup(
         Ok(res) => set_err_out(err_out, res),
         Err(_) => set_err_out(err_out, Err("panic in MobileSetup".into())),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn hiddify_apple_mobile_cancel_start() {
+    let _ = panic::catch_unwind(|| {
+        global_core().cancel_start();
+    });
 }
 
 #[no_mangle]

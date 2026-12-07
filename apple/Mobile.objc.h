@@ -28,9 +28,12 @@
 @property (nonatomic) BOOL fixAndroidStack;
 @property (nonatomic) int64_t memoryLimit;
 @property (nonatomic) BOOL lowMemory;
+@property (nonatomic) NSString* _Nonnull appVersion;
+@property (nonatomic) NSString* _Nonnull appMarketingVersion;
 @end
 
 FOUNDATION_EXPORT BOOL MobileAddGrpcClientPublicKey(NSData* _Nullable clientPublicKey, NSError* _Nullable* _Nullable error);
+FOUNDATION_EXPORT void MobileCancelStart(void);
 FOUNDATION_EXPORT void MobileClose(long mode);
 FOUNDATION_EXPORT NSData* _Nullable MobileGetServerPublicKey(void);
 FOUNDATION_EXPORT void MobilePause(void);

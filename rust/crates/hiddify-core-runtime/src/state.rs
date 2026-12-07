@@ -109,6 +109,8 @@ pub struct CoreManager {
     pub device_memory_limit: AtomicI64,
     pub device_low_memory: AtomicBool,
     pub memory_limit_enabled: AtomicBool,
+    pub app_version: RwLock<String>,
+    pub app_marketing_version: RwLock<String>,
     pub op_lock: AsyncMutex<()>,
     pub start_cancel: Mutex<CancelToken>,
     pub run_cancel: Mutex<CancelToken>,
@@ -164,6 +166,8 @@ pub fn global_core() -> &'static Arc<CoreManager> {
             device_memory_limit: AtomicI64::new(0),
             device_low_memory: AtomicBool::new(false),
             memory_limit_enabled: AtomicBool::new(cfg!(target_os = "ios")),
+            app_version: RwLock::new(String::new()),
+            app_marketing_version: RwLock::new(String::new()),
             op_lock: AsyncMutex::new(()),
             start_cancel: Mutex::new(CancelToken::new()),
             run_cancel: Mutex::new(CancelToken::new()),
@@ -312,6 +316,15 @@ impl CoreManager {
         self.device_memory_limit
             .store(memory_limit, Ordering::Release);
         self.device_low_memory.store(low_memory, Ordering::Release);
+    }
+
+    pub fn set_app_version(&self, version: String, marketing_version: String) {
+        *self.app_version.write() = version;
+        *self.app_marketing_version.write() = marketing_version;
+    }
+
+    pub fn cancel_start(&self) {
+        self.start_cancel.lock().cancel();
     }
 
     pub fn set_memory_limit_enabled(&self, enabled: bool) {

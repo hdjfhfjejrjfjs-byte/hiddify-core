@@ -44,6 +44,8 @@ typedef struct {
     bool fix_android_stack;
     int64_t memory_limit;
     bool low_memory;
+    const char* app_version;
+    const char* app_marketing_version;
 } HiddifyMobileSetupOptionsC;
 
 typedef struct {
@@ -65,6 +67,7 @@ extern void hiddify_apple_interface_listener_update(uintptr_t listener_id, const
 extern void hiddify_apple_interface_listener_path(uintptr_t listener_id, const char* network_path);
 
 extern bool hiddify_apple_mobile_setup(const HiddifyMobileSetupOptionsC* opts, const HiddifyApplePlatformCallbacks* platform_cb, char** err_out);
+extern void hiddify_apple_mobile_cancel_start(void);
 extern bool hiddify_apple_mobile_start(const char* config_path, const char* config_content, char** err_out);
 extern bool hiddify_apple_mobile_stop(char** err_out);
 extern void hiddify_apple_mobile_close(long mode);
@@ -770,6 +773,8 @@ static bool populate_platform_callbacks(id<LibboxPlatformInterface> _Nullable pl
         _tempDir = @"";
         _listen = @"";
         _secret = @"";
+        _appVersion = @"";
+        _appMarketingVersion = @"";
     }
     return self;
 }
@@ -805,6 +810,8 @@ BOOL MobileSetup(MobileSetupOptions* opt, id<LibboxPlatformInterface> platformIn
     cOpts.fix_android_stack = opt.fixAndroidStack ? true : false;
     cOpts.memory_limit = opt.memoryLimit;
     cOpts.low_memory = opt.lowMemory ? true : false;
+    cOpts.app_version = opt.appVersion ? [opt.appVersion UTF8String] : "";
+    cOpts.app_marketing_version = opt.appMarketingVersion ? [opt.appMarketingVersion UTF8String] : "";
 
     HiddifyApplePlatformCallbacks cb;
     bool hasPlat = populate_platform_callbacks(platformInterface, &cb);
@@ -812,6 +819,10 @@ BOOL MobileSetup(MobileSetupOptions* opt, id<LibboxPlatformInterface> platformIn
     bool ok = hiddify_apple_mobile_setup(&cOpts, hasPlat ? &cb : NULL, &cErr);
     if (!ok) hiddify_fill_nserror(error, cErr, @"HiddifyMobile");
     return ok ? YES : NO;
+}
+
+void MobileCancelStart(void) {
+    hiddify_apple_mobile_cancel_start();
 }
 
 BOOL MobileStart(NSString* configPath, NSString* configContent, NSError** error) {
