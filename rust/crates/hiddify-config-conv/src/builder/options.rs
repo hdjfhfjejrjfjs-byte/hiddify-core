@@ -415,6 +415,8 @@ pub struct HiddifyOptions {
     pub allow_connection_from_lan: bool,
     #[serde(default, rename = "block-quic")]
     pub block_quic: bool,
+    #[serde(default, rename = "blocklist")]
+    pub blocklist: Option<Value>,
 
     // Flattened ChainOptions
     #[serde(default, rename = "chain-status")]
@@ -523,7 +525,7 @@ fn prune_null_fields(val: &mut Value, is_root: bool) {
         Value::Object(map) => {
             map.retain(|_, v| !v.is_null());
             for (k, v) in map.iter_mut() {
-                if is_root && k == "route-rule" {
+                if is_root && (k == "route-rule" || k == "blocklist") {
                     continue;
                 }
                 prune_null_fields(v, false);

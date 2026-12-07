@@ -357,3 +357,31 @@ fn test_resolve_rule_placed_after_sniff_hijack_and_user_dns_block_precedence() {
         }
     }
 }
+
+#[test]
+fn global_blocklist_emitted_in_route_and_enables_ip_resolve() {
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.region = "other".to_string();
+    opt.enable_fake_dns = false;
+    opt.resolve_destination = true;
+    opt.blocklist = Some(json!({
+        "reject_mode": "drop",
+        "entries": [
+            { "id": "b1", "kind": "ip", "value": "203.0.113.10", "enabled": true, "note": "" },
+            { "id": "b2", "kind": "domain_suffix", "value": "ads.example", "enabled": true, "note": "" }
+        ]
+    }));
+
+    let built = build_config(&one_proxy_json(), &opt, &base_ctx()).unwrap();
+    let doc: Value = serde_json::from_str(&built.config_json).unwrap();
+    assert_eq!(doc["route"]["blocklist"]["reject_mode"], "drop");
+    assert_eq!(
+        doc["route"]["blocklist"]["entries"].as_array().unwrap().len(),
+        2
+    );
+    let route_rules = doc["route"]["rules"].as_array().unwrap();
+    assert!(
+        route_rules.iter().any(|r| r["action"] == "resolve"),
+        "enabled IP/CIDR entry in global blocklist must enable route resolve rule"
+    );
+}

@@ -636,10 +636,12 @@ pub fn build_routing_and_dns_rules(
     }
 
     // Add conditional `resolve` rule when `resolve_destination` is enabled (default true),
-    // Fake DNS is off, and at least one route rule from `user_rules_at` onward matches by IP
-    // (`v2/config/resolve_destination.go` `04da6120`).
+    // Fake DNS is off, and at least one route rule from `user_rules_at` onward OR an enabled
+    // global blocklist entry matches by IP (`v2/config/resolve_destination.go` `04da6120`).
     if hopt.resolve_destination && !hopt.enable_fake_dns {
-        let needs_ip_resolve = route_rules[user_rules_at..].iter().any(rule_routes_by_ip);
+        let blocklist_has_ip = hopt.blocklist.as_ref().is_some_and(blocklist_has_enabled_ip);
+        let needs_ip_resolve =
+            blocklist_has_ip || route_rules[user_rules_at..].iter().any(rule_routes_by_ip);
         if needs_ip_resolve {
             let resolve_strat = client_dns_strategy(DomainStrategy::AsIs, hopt.ipv6_mode);
             let mut resolve_rule = Map::new();
@@ -714,8 +716,30 @@ pub fn build_routing_and_dns_rules(
         Value::Object(default_resolver),
     );
     insert_bool_true(&mut route, "ipv6_fallback", ipv6_for_clients(hopt.ipv6_mode));
+    if let Some(bl) = hopt.blocklist.as_ref().filter(|v| v.is_object()) {
+        route.insert("blocklist".to_string(), bl.clone());
+    }
 
     Value::Object(route)
+}
+
+fn blocklist_has_enabled_ip(bl: &Value) -> bool {
+    let Some(entries) = bl.get("entries").and_then(Value::as_array) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        if !enabled {
+            return false;
+        }
+        matches!(
+            obj.get("kind").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("ip" | "cidr")
+        )
+    })
 }
 
 fn rule_routes_by_ip(rule: &Value) -> bool {
