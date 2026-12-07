@@ -472,11 +472,15 @@ pub fn build_routing_and_dns_rules(
         "protocol": ["dns"],
         "action": "hijack-dns"
     }));
+    // Upstream Go `v2/config/builder.go:774`: `resolve` runs right after `sniff` + `hijack-dns`,
+    // and only when user/region rules from `user_rules_at` onward route by destination IP.
+    let resolve_at = route_rules.len();
     route_rules.push(json!({
         "ip_cidr": ["10.10.34.0/24", "2001:4188:2:600:10:10:34:0/120"],
         "action": "route",
         "outbound": main_detour
     }));
+    let user_rules_at = route_rules.len();
 
     let mut app_rules = AppRouteRulesBuilder::new(hopt, main_detour);
     if use_app_rules {
@@ -507,6 +511,7 @@ pub fn build_routing_and_dns_rules(
     }
 
     if use_app_rules {
+        strip_blocked_domains_from_force_direct_dns(&mut dns_rules, &app_rules.dns_rules);
         dns_rules.extend(app_rules.dns_rules);
         rule_sets.extend(app_rules.rule_sets);
     }
@@ -631,24 +636,16 @@ pub fn build_routing_and_dns_rules(
     }
 
     // Add conditional `resolve` rule when `resolve_destination` is enabled (default true),
-    // Fake DNS is off, and at least one route rule matches by IP (`v2/config/resolve_destination.go` `04da6120`).
+    // Fake DNS is off, and at least one route rule from `user_rules_at` onward matches by IP
+    // (`v2/config/resolve_destination.go` `04da6120`).
     if hopt.resolve_destination && !hopt.enable_fake_dns {
-        let needs_ip_resolve = route_rules.iter().any(rule_routes_by_ip);
+        let needs_ip_resolve = route_rules[user_rules_at..].iter().any(rule_routes_by_ip);
         if needs_ip_resolve {
             let resolve_strat = client_dns_strategy(DomainStrategy::AsIs, hopt.ipv6_mode);
             let mut resolve_rule = Map::new();
             resolve_rule.insert("action".to_string(), Value::String("resolve".to_string()));
             insert_str_nonempty(&mut resolve_rule, "strategy", resolve_strat.as_singbox_str());
-            let insert_pos = route_rules
-                .iter()
-                .position(|r| {
-                    !matches!(
-                        r.get("action").and_then(Value::as_str),
-                        Some("sniff" | "hijack-dns")
-                    )
-                })
-                .unwrap_or(route_rules.len());
-            route_rules.insert(insert_pos, Value::Object(resolve_rule));
+            route_rules.insert(resolve_at, Value::Object(resolve_rule));
         }
     }
 
@@ -766,4 +763,67 @@ fn rule_routes_by_ip(rule: &Value) -> bool {
         }
     }
     false
+}
+
+/// Removes any domain explicitly targeted by a user `Block` (`predefined: REFUSED`) DNS rule
+/// from the built-in `force_direct_dns_rules` so explicit user domain blocks also take effect
+/// at the DNS layer (e.g. when blocking `google.com`).
+fn strip_blocked_domains_from_force_direct_dns(
+    force_direct_rules: &mut Vec<Value>,
+    app_dns_rules: &[Value],
+) {
+    let mut blocked_exact: HashSet<String> = HashSet::new();
+    let mut blocked_suffixes: Vec<String> = Vec::new();
+    for rule in app_dns_rules {
+        let Some(obj) = rule.as_object() else {
+            continue;
+        };
+        if obj.get("action").and_then(Value::as_str) != Some("predefined") {
+            continue;
+        }
+        if let Some(arr) = obj.get("domain").and_then(Value::as_array) {
+            for d in arr.iter().filter_map(Value::as_str) {
+                let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    blocked_exact.insert(norm);
+                }
+            }
+        }
+        if let Some(arr) = obj.get("domain_suffix").and_then(Value::as_array) {
+            for s in arr.iter().filter_map(Value::as_str) {
+                let norm = s.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    blocked_suffixes.push(norm);
+                }
+            }
+        }
+    }
+    if blocked_exact.is_empty() && blocked_suffixes.is_empty() {
+        return;
+    }
+
+    let is_blocked = |host: &str| -> bool {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if blocked_exact.contains(&h) {
+            return true;
+        }
+        blocked_suffixes.iter().any(|suf| {
+            if let Some(sub) = suf.strip_prefix('.') {
+                !sub.is_empty() && h.ends_with(suf)
+            } else {
+                h == *suf || h.ends_with(&format!(".{suf}"))
+            }
+        })
+    };
+
+    force_direct_rules.retain_mut(|rule| {
+        let Some(obj) = rule.as_object_mut() else {
+            return true;
+        };
+        let Some(arr) = obj.get_mut("domain").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        arr.retain(|v| !v.as_str().is_some_and(is_blocked));
+        !arr.is_empty()
+    });
 }

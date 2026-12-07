@@ -288,3 +288,72 @@ fn test_builder_unblocker_selectable_and_default_clash_secret_stable() {
     assert_eq!(ep["type"], "warp");
     assert_eq!(ep["scanner"]["enabled"], true);
 }
+
+#[test]
+fn test_resolve_rule_placed_after_sniff_hijack_and_user_dns_block_precedence() {
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.resolve_destination = true;
+    opt.enable_fake_dns = false;
+    opt.route_rule = Some(json!({
+        "rules": [
+            {
+                "list_order": 0,
+                "enabled": true,
+                "name": "IP Blocklist",
+                "outbound": "block",
+                "ip_cidr": ["17.57.145.134/32"]
+            },
+            {
+                "list_order": 1,
+                "enabled": true,
+                "name": "Domain Blocklist",
+                "outbound": "block",
+                "domain": ["google.com"]
+            }
+        ]
+    }));
+
+    let built = build_config(&one_proxy_json(), &opt, &base_ctx()).unwrap();
+    let doc: Value = serde_json::from_str(&built.config_json).unwrap();
+    let route_rules = doc["route"]["rules"].as_array().unwrap();
+
+    let sniff_pos = route_rules
+        .iter()
+        .position(|r| r["action"] == "sniff")
+        .expect("sniff rule present");
+    let hijack_pos = route_rules
+        .iter()
+        .position(|r| r["action"] == "hijack-dns")
+        .expect("hijack-dns rule present");
+    let resolve_pos = route_rules
+        .iter()
+        .position(|r| r["action"] == "resolve")
+        .expect("resolve rule present");
+    let block_ip_pos = route_rules
+        .iter()
+        .position(|r| r["ip_cidr"] == json!(["17.57.145.134/32"]))
+        .expect("IP block rule present");
+
+    assert!(
+        resolve_pos > sniff_pos && resolve_pos > hijack_pos && resolve_pos < block_ip_pos,
+        "resolve ({resolve_pos}) must sit after sniff ({sniff_pos}) & hijack-dns ({hijack_pos}) and before user IP block ({block_ip_pos})"
+    );
+
+    // Explicitly blocked `google.com` must be stripped from force-direct DNS rules so the
+    // user's `predefined: REFUSED` DNS rule actually fires.
+    let dns_rules = doc["dns"]["rules"].as_array().unwrap();
+    let block_dns_idx = dns_rules
+        .iter()
+        .position(|r| r["action"] == "predefined" && r["domain"] == json!(["google.com"]))
+        .expect("DNS REFUSED rule for google.com present");
+    for (idx, r) in dns_rules.iter().enumerate() {
+        if idx < block_dns_idx {
+            if let Some(doms) = r["domain"].as_array() {
+                assert!(
+                    !doms.iter().any(|d| d == "google.com"),
+                    "earlier force-direct DNS rule at idx {idx} must not shadow blocked google.com"
+                );
+            }
+        }
+    }
+}
