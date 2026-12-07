@@ -625,8 +625,31 @@ pub fn build_routing_and_dns_rules(
         route_rules.push(json!({
             "protocol": ["quic"],
             "action": "reject",
-            "method": "default"
+            "method": "default",
+            "no_drop": true
         }));
+    }
+
+    // Add conditional `resolve` rule when `resolve_destination` is enabled (default true),
+    // Fake DNS is off, and at least one route rule matches by IP (`v2/config/resolve_destination.go` `04da6120`).
+    if hopt.resolve_destination && !hopt.enable_fake_dns {
+        let needs_ip_resolve = route_rules.iter().any(rule_routes_by_ip);
+        if needs_ip_resolve {
+            let resolve_strat = client_dns_strategy(DomainStrategy::AsIs, hopt.ipv6_mode);
+            let mut resolve_rule = Map::new();
+            resolve_rule.insert("action".to_string(), Value::String("resolve".to_string()));
+            insert_str_nonempty(&mut resolve_rule, "strategy", resolve_strat.as_singbox_str());
+            let insert_pos = route_rules
+                .iter()
+                .position(|r| {
+                    !matches!(
+                        r.get("action").and_then(Value::as_str),
+                        Some("sniff" | "hijack-dns")
+                    )
+                })
+                .unwrap_or(route_rules.len());
+            route_rules.insert(insert_pos, Value::Object(resolve_rule));
+        }
     }
 
     let remote_client_strat = client_dns_strategy(hopt.remote_dns_domain_strategy, hopt.ipv6_mode);
@@ -696,4 +719,51 @@ pub fn build_routing_and_dns_rules(
     insert_bool_true(&mut route, "ipv6_fallback", ipv6_for_clients(hopt.ipv6_mode));
 
     Value::Object(route)
+}
+
+fn rule_routes_by_ip(rule: &Value) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("logical") {
+        return obj
+            .get("rules")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(rule_routes_by_ip));
+    }
+    if obj.get("ip_is_private").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["ip_cidr", "geoip"] {
+        if obj
+            .get(key)
+            .is_some_and(|v| match v {
+                Value::Array(a) => !a.is_empty(),
+                Value::String(s) => !s.is_empty(),
+                _ => false,
+            })
+        {
+            return true;
+        }
+    }
+    if obj
+        .get("rule_set_ip_cidr_match_source")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    if let Some(rs) = obj.get("rule_set") {
+        match rs {
+            Value::String(s) => return s.starts_with("geoip-"),
+            Value::Array(a) => {
+                return a
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| s.starts_with("geoip-"));
+            }
+            _ => {}
+        }
+    }
+    false
 }

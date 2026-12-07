@@ -20,7 +20,11 @@ fn sensitive_config_key_regex() -> &'static Regex {
 
 pub fn is_sensitive_config_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    if lower.ends_with("_port") || lower == "listen" || lower == "listen_port" {
+    if lower.ends_with("_port")
+        || lower == "listen"
+        || lower == "listen_port"
+        || lower == "key_share"
+    {
         return false;
     }
     sensitive_config_key_regex().is_match(&lower)
@@ -67,7 +71,7 @@ fn scrubbers() -> &'static ReportScrubbers {
     SCRUBBERS.get_or_init(|| ReportScrubbers {
         rules: vec![
             (
-                Regex::new(r#"(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5?|hysteria2?|hy2|tuic|juicity|wireguard|wg|awg|warp|mieru|naive|anytls|shadowtls|sdns|ssh|sudoku)://[^\s"'<>]+"#).unwrap(),
+                Regex::new(r#"(?i)\b(?:vless|vmess|trojan|ss|ssr|socks5?|hysteria2?|hy2|tuic|juicity|sq|shadowquic|wireguard|wg|awg|warp|mieru|naive|anytls|shadowtls|sdns|ssh|sudoku)://[^\s"'<>]+"#).unwrap(),
                 "<link>",
             ),
             (

@@ -367,6 +367,7 @@ pub fn build_outbound_group_list(
             resting,
             insecure_reason,
             deep_search_available,
+            needs_upgrade: Vec::new(),
         };
         cache.insert(tag.to_string(), info.clone());
         Some(info)

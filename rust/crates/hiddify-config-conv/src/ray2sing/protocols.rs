@@ -608,6 +608,63 @@ pub fn juicity_singbox(juicity_url: &str) -> Result<Map<String, Value>, String> 
 }
 
 // ============================================================================
+// ShadowQUIC (sq://user:pass@host:port?sni=...&alpn=...&udp_over_stream=1#tag)
+// ============================================================================
+
+pub fn shadowquic_singbox(sq_url: &str) -> Result<Map<String, Value>, String> {
+    let u = parse_url(sq_url, 443)?;
+    let mut sni = get_one_of_default(&u.params, "", &["sni", "server_name", "peer"]);
+    if sni.is_empty() && !is_ip_only(&u.hostname) {
+        sni = u.hostname.clone();
+    }
+    let cc = get_one_of_default(&u.params, "", &["congestion_control", "congestioncontrol", "cc"]);
+    let udp_over_stream = to_bool(
+        &get_one_of_default(&u.params, "1", &["udp_over_stream", "udpoverstream", "uos"]),
+        true,
+    );
+    let zero_rtt = to_bool(
+        &get_one_of_default(&u.params, "", &["zero_rtt_handshake", "zero_rtt", "zerortt"]),
+        false,
+    );
+
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::String("shadowquic".to_string()));
+    out.insert("tag".to_string(), Value::String(u.name.clone()));
+    u.apply_server_options(&mut out);
+    if !u.username.is_empty() {
+        out.insert("username".to_string(), Value::String(u.username));
+    }
+    if !u.password.is_empty() {
+        out.insert("password".to_string(), Value::String(u.password));
+    }
+    if !sni.is_empty() {
+        out.insert("server_name".to_string(), Value::String(sni));
+    }
+    let alpn_raw = get_one_of_default(&u.params, "", &["alpn"]);
+    if !alpn_raw.is_empty() {
+        let alpn: Vec<String> = alpn_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !alpn.is_empty() {
+            out.insert("alpn".to_string(), json!(alpn));
+        }
+    }
+    if !cc.is_empty() {
+        out.insert("congestion_control".to_string(), Value::String(cc));
+    }
+    if udp_over_stream {
+        out.insert("udp_over_stream".to_string(), Value::Bool(true));
+    }
+    if zero_rtt {
+        out.insert("zero_rtt_handshake".to_string(), Value::Bool(true));
+    }
+    Ok(out)
+}
+
+// ============================================================================
 // AnyTLS (anytls.go)
 // ============================================================================
 

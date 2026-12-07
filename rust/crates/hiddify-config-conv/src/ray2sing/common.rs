@@ -735,6 +735,7 @@ const KNOWN_PREFIXES: &[&str] = &[
     "mierus://",
     "anytls://",
     "juicity://",
+    "shadowquic://",
     "masque://",
     "aether://",
     "trojan://",
@@ -758,6 +759,7 @@ const KNOWN_PREFIXES: &[&str] = &[
     "tor://",
     "awg://",
     "ss://",
+    "sq://",
     "wg://",
 ];
 

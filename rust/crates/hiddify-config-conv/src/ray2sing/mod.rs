@@ -85,6 +85,8 @@ fn process_single_config(config: &str, _use_xray_when_possible: bool) -> Result<
         OutEnd::Outbound(protocols::tuic_singbox(config)?)
     } else if config.starts_with("juicity://") {
         OutEnd::Outbound(protocols::juicity_singbox(config)?)
+    } else if config.starts_with("sq://") || config.starts_with("shadowquic://") {
+        OutEnd::Outbound(protocols::shadowquic_singbox(config)?)
     } else if config.starts_with("hysteria://") {
         OutEnd::Outbound(protocols::hysteria_singbox(config)?)
     } else if config.starts_with("hysteria2://") || config.starts_with("hy2://") {
@@ -276,4 +278,28 @@ pub fn ray_to_singbox_json(configs: &str, use_xray_when_possible: bool) -> Resul
 #[cfg(feature = "wasm")]
 pub fn ray2singbox_wasm(input: &str) -> Result<String, String> {
     ray_to_singbox_json(input, false)
+}
+
+#[cfg(test)]
+mod shadowquic_tests {
+    use super::*;
+
+    #[test]
+    fn parse_shadowquic_links() {
+        let link = "sq://alice:secret@example.com:8443?sni=example.com&alpn=h3,h2&congestion_control=bbr&zero_rtt=1#SQ-Node";
+        let val = generate_config_lite(link, false).expect("parse sq:// link");
+        let obs = val["outbounds"].as_array().expect("outbounds array");
+        assert_eq!(obs.len(), 1);
+        let ob = &obs[0];
+        assert_eq!(ob["type"], "shadowquic");
+        assert_eq!(ob["server"], "example.com");
+        assert_eq!(ob["server_port"], 8443);
+        assert_eq!(ob["username"], "alice");
+        assert_eq!(ob["password"], "secret");
+        assert_eq!(ob["congestion_control"], "bbr");
+        assert_eq!(ob["zero_rtt_handshake"], true);
+        assert_eq!(ob["udp_over_stream"], true);
+        assert_eq!(ob["server_name"], "example.com");
+        assert_eq!(ob["alpn"], serde_json::json!(["h3", "h2"]));
+    }
 }

@@ -12,7 +12,7 @@ use crate::builder::chain::{
 use crate::builder::options::{
     dial_detour, insert_bool_true, insert_str_nonempty,
     is_predefined_outbound_tag, BuildContext, HiddifyOptions, BALANCER_TOLERANCE,
-    BALANCER_TOLERANCE_RATIO, DEFAULT_PROXY_FIRST, DEFAULT_PROXY_LOWEST,
+    BALANCER_TOLERANCE_RATIO, DEFAULT_PROXY_FIRST,
     OUTBOUND_DIRECT_FRAGMENT_TAG, OUTBOUND_DIRECT_TAG, OUTBOUND_ROUND_ROBIN_TAG,
     OUTBOUND_SELECT_TAG, OUTBOUND_URL_TEST_TAG, OUTBOUND_WARP_CONFIG_DETOUR,
 };
@@ -1095,8 +1095,54 @@ pub fn build_outbounds(
     );
     balancer_map.insert("outbounds".to_string(), json!(tags));
     balancer_map.insert("interrupt_exist_connections".to_string(), Value::Bool(true));
-    insert_str_nonempty(&mut balancer_map, "strategy", &opt.balancer_strategy);
-    balancer_map.insert("delay_acceptable_ratio".to_string(), Value::from(2));
+
+    // Goal-based auto modes (`v2/config/auto_mode.go` `36129fff` + `70036760` parity).
+    let mut eff_mode = opt.default_proxy.as_str();
+    let mut sub_strategy = crate::builder::options::normalize_subscription_strategy(&opt.balancer_strategy);
+    if sub_strategy == crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE {
+        if !matches!(
+            eff_mode,
+            crate::builder::options::DEFAULT_PROXY_STABLE
+                | crate::builder::options::DEFAULT_PROXY_GAMING
+                | crate::builder::options::DEFAULT_PROXY_STREAMING
+        ) {
+            eff_mode = crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE;
+        }
+        sub_strategy = "";
+    }
+    match eff_mode {
+        crate::builder::options::DEFAULT_PROXY_STABLE => {
+            balancer_map.insert("strategy".to_string(), Value::String("lowest-delay".to_string()));
+            balancer_map.insert("tolerance".to_string(), Value::from(100));
+            balancer_map.insert("tolerance_ratio".to_string(), json!(1.0));
+        }
+        crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE => {
+            balancer_map.insert("strategy".to_string(), Value::String("pool".to_string()));
+            balancer_map.insert("pool".to_string(), Value::from(1));
+        }
+        crate::builder::options::DEFAULT_PROXY_GAMING => {
+            balancer_map.insert("strategy".to_string(), Value::String("lowest-delay".to_string()));
+            balancer_map.insert("tolerance".to_string(), Value::from(100));
+            balancer_map.insert("tolerance_ratio".to_string(), json!(0.2));
+            balancer_map.insert("jitter_weight".to_string(), json!(2.0));
+        }
+        crate::builder::options::DEFAULT_PROXY_STREAMING => {
+            balancer_map.insert("strategy".to_string(), Value::String("lowest-delay".to_string()));
+            balancer_map.insert("tolerance".to_string(), Value::from(100));
+            balancer_map.insert("tolerance_ratio".to_string(), json!(0.3));
+            balancer_map.insert("jitter_weight".to_string(), json!(1.0));
+        }
+        _ => {
+            if !sub_strategy.is_empty() {
+                balancer_map.insert("strategy".to_string(), Value::String(sub_strategy.to_string()));
+                balancer_map.insert("delay_acceptable_ratio".to_string(), Value::from(2));
+            } else {
+                balancer_map.insert("strategy".to_string(), Value::String("pool".to_string()));
+                balancer_map.insert("tolerance".to_string(), Value::from(100));
+                balancer_map.insert("tolerance_ratio".to_string(), json!(0.5));
+            }
+        }
+    }
     let balancer = Value::Object(balancer_map);
 
     let mut selector_tags = tags.clone();
@@ -1112,10 +1158,12 @@ pub fn build_outbounds(
         st.extend(selector_tags);
         selector_tags = st;
 
-        match opt.default_proxy.as_str() {
-            DEFAULT_PROXY_LOWEST => default_select = OUTBOUND_URL_TEST_TAG.to_string(),
-            DEFAULT_PROXY_FIRST => {}
-            _ => default_select = OUTBOUND_ROUND_ROBIN_TAG.to_string(),
+        if crate::builder::options::starts_on_balance(eff_mode) {
+            default_select = OUTBOUND_ROUND_ROBIN_TAG.to_string();
+        } else if eff_mode == DEFAULT_PROXY_FIRST {
+            // keep first tag
+        } else {
+            default_select = OUTBOUND_URL_TEST_TAG.to_string();
         }
     }
 

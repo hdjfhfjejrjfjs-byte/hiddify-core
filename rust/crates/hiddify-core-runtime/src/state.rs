@@ -542,7 +542,7 @@ impl CoreManager {
     }
 
     pub async fn parse_config(&self, req: &ParseRequest) -> Result<ParseResponse, String> {
-        let raw_bytes = if !req.content.is_empty() {
+        let mut raw_bytes = if !req.content.is_empty() {
             req.content.as_bytes().to_vec()
         } else {
             let src_path = if !req.temp_path.is_empty() {
@@ -553,21 +553,80 @@ impl CoreManager {
             fs::read(src_path).map_err(|e| format!("read profile {src_path}: {e}"))?
         };
 
-        let hopt = self.hiddify_options.read().clone();
-        let parsed_json = parse_and_validate_profile(&raw_bytes, &hopt).await?;
+        // Unwrap encodify-disguised payloads before decrypting/parsing.
+        if let Ok(text) = std::str::from_utf8(&raw_bytes) {
+            let secrets = if req.password.is_empty() {
+                Vec::new()
+            } else {
+                vec![req.password.clone()]
+            };
+            let decoded = crate::protect::handle_encodify_decode(
+                &crate::proto::hcore::EncodifyDecodeRequest {
+                    text: text.to_string(),
+                    secrets,
+                },
+            );
+            if decoded.status == crate::proto::hcore::EncodifyStatus::EncodifyDecoded as i32
+                && !decoded.content.is_empty()
+            {
+                raw_bytes = decoded.content;
+            } else if decoded.status
+                == crate::proto::hcore::EncodifyStatus::EncodifyNeedPassword as i32
+            {
+                return Ok(ParseResponse {
+                    response_code: ResponseCode::Failed as i32,
+                    content: String::new(),
+                    message: "password required to decode disguised config".to_string(),
+                    protection: crate::proto::hcore::Protection::None as i32,
+                    has_password: true,
+                    need_password: true,
+                });
+            }
+        }
 
+        let (plain_bytes, protection, has_password) =
+            match crate::protect::open_protected_config(&raw_bytes, &req.password, req.unlock) {
+                Ok(v) => v,
+                Err((msg, need_password)) => {
+                    return Ok(ParseResponse {
+                        response_code: ResponseCode::Failed as i32,
+                        content: String::new(),
+                        message: msg,
+                        protection: crate::proto::hcore::Protection::None as i32,
+                        has_password: need_password,
+                        need_password,
+                    });
+                }
+            };
+
+        let hopt = self.hiddify_options.read().clone();
+        let parsed_json = parse_and_validate_profile(&plain_bytes, &hopt).await?;
+
+        let is_full_protected = protection == crate::proto::hcore::Protection::Full && !req.unlock;
         if !req.config_path.is_empty() {
             if let Some(parent) = Path::new(&req.config_path).parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            fs::write(&req.config_path, parsed_json.as_bytes())
+            let bytes_to_store = if is_full_protected {
+                raw_bytes.as_slice()
+            } else {
+                parsed_json.as_bytes()
+            };
+            fs::write(&req.config_path, bytes_to_store)
                 .map_err(|e| format!("write parsed profile {}: {e}", req.config_path))?;
         }
 
         Ok(ParseResponse {
             response_code: ResponseCode::Ok as i32,
-            content: parsed_json,
+            content: if is_full_protected {
+                String::new()
+            } else {
+                parsed_json
+            },
             message: String::new(),
+            protection: protection as i32,
+            has_password,
+            need_password: false,
         })
     }
 
@@ -1359,6 +1418,9 @@ impl CoreManager {
                 .map_err(|e| format!("parse raw sing-box config: {e}"))?;
             return Ok((text, DelegatedProxyInfo::default()));
         }
+
+        let (raw_bytes, _, _) = crate::protect::open_protected_config(&raw_bytes, "", false)
+            .map_err(|(e, _)| e)?;
 
         let hopt = self.hiddify_options.read().clone();
         let parsed_singbox_json = parse_and_validate_profile(&raw_bytes, &hopt).await?;

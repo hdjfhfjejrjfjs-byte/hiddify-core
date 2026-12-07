@@ -146,11 +146,21 @@ fn set_experimental(
         insert_bool_true(&mut cache_file, "store_fakeip", hopt.enable_fake_dns);
 
         let mut monitoring = Map::new();
-        if hopt.url_test_interval != 0 {
+        let eff_interval = if hopt.default_proxy == options::DEFAULT_PROXY_GAMING
+            && (hopt.url_test_interval == 0 || hopt.url_test_interval == 600)
+        {
+            60
+        } else {
+            hopt.url_test_interval
+        };
+        if eff_interval != 0 {
             monitoring.insert(
                 "interval".to_string(),
-                Value::String(format_go_duration_secs(hopt.url_test_interval)),
+                Value::String(format_go_duration_secs(eff_interval)),
             );
+        }
+        if options::measures_jitter(&hopt.default_proxy) {
+            monitoring.insert("measure_jitter".to_string(), Value::Bool(true));
         }
         monitoring.insert("urls".to_string(), json!(hopt.connection_test_urls));
         insert_str_nonempty(&mut monitoring, "ipinfo_url", &hopt.ipinfo_url);

@@ -2749,6 +2749,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sing",
  "sing-box",
  "sing-box-common",
@@ -2760,6 +2761,7 @@ dependencies = [
  "tonic",
  "tonic-build",
  "tower 0.5.3",
+ "url",
  "uuid",
  "webpki-roots 0.26.11",
 ]
@@ -6131,10 +6133,14 @@ name = "sing-box-common"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "argon2",
  "async-trait",
  "base64 0.22.1",
+ "brotli",
  "bytes",
+ "chacha20poly1305",
  "ed25519-dalek 2.2.0",
+ "flate2",
  "hex",
  "hiddify-edgescan",
  "hiddify-net",

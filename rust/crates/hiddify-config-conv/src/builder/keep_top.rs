@@ -22,6 +22,7 @@ const LAZY_OUTBOUND_TYPES: &[&str] = &[
     "hysteria2",
     "tuic",
     "juicity",
+    "shadowquic",
     "anytls",
     "shadowtls",
     "ssh",
@@ -242,6 +243,55 @@ pub fn apply_keep_top(
         }
     }
     countries.sort();
+
+    // Filter profile proxies by chosen protocols/transports (`v2/config/keep_top.go` `d6ab0ae3` parity).
+    // If no proxy matches, keep all so the filter never leaves the profile empty.
+    if !hopt.keep_top_protocols.is_empty() || !hopt.keep_top_transports.is_empty() {
+        let protos: HashSet<String> = hopt
+            .keep_top_protocols
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let transports: HashSet<String> = hopt
+            .keep_top_transports
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let wanted_set: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+        let mut matched: HashSet<String> = HashSet::new();
+        if let Some(obs) = options.get("outbounds").and_then(Value::as_array) {
+            for ob in obs {
+                let Some(obj) = ob.as_object() else { continue };
+                let tag = obj.get("tag").and_then(Value::as_str).unwrap_or("");
+                if !wanted_set.contains(tag) || is_chain_hop(tag) {
+                    continue;
+                }
+                let typ = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let trans = obj
+                    .get("transport")
+                    .and_then(|t| t.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tcp")
+                    .to_ascii_lowercase();
+                let proto_ok = protos.is_empty() || protos.contains(&typ);
+                let trans_ok = transports.is_empty() || transports.contains(&trans);
+                if proto_ok && trans_ok {
+                    matched.insert(tag.to_string());
+                }
+            }
+        }
+        if !matched.is_empty() && matched.len() < wanted_set.len() {
+            let keep_vec: Vec<String> = matched.into_iter().collect();
+            let _ = keep_only_proxies(options, &keep_vec);
+        }
+    }
+
     if count <= 0 && !answering && countries.is_empty() {
         return 0;
     }

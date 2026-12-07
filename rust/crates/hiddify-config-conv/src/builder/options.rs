@@ -57,6 +57,45 @@ pub const CHAIN_UNBLOCKER_TAG: &str = "🔓 Unblocker §hide§";
 
 pub const DEFAULT_PROXY_LOWEST: &str = "lowest";
 pub const DEFAULT_PROXY_FIRST: &str = "first";
+pub const DEFAULT_PROXY_BALANCE: &str = "balance";
+pub const DEFAULT_PROXY_STABLE: &str = "stable";
+pub const DEFAULT_PROXY_SPREAD: &str = "spread";
+pub const DEFAULT_PROXY_FIRST_ALIVE: &str = "first-alive";
+pub const DEFAULT_PROXY_GAMING: &str = "gaming";
+pub const DEFAULT_PROXY_STREAMING: &str = "streaming";
+
+pub fn starts_on_balance(mode: &str) -> bool {
+    matches!(
+        mode,
+        DEFAULT_PROXY_BALANCE
+            | DEFAULT_PROXY_STABLE
+            | DEFAULT_PROXY_SPREAD
+            | DEFAULT_PROXY_FIRST_ALIVE
+            | DEFAULT_PROXY_GAMING
+            | DEFAULT_PROXY_STREAMING
+    )
+}
+
+pub fn measures_jitter(mode: &str) -> bool {
+    matches!(mode, DEFAULT_PROXY_GAMING | DEFAULT_PROXY_STREAMING)
+}
+
+/// Normalizes a subscription's `balancer-strategy` (`v2/config/auto_mode.go:subscriptionStrategy`
+/// `70036760` parity): maps known aliases and drops unknown names instead of failing `Start()`.
+pub fn normalize_subscription_strategy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "round-robin" | "roundrobin" | "round_robin" => "round-robin",
+        "consistent-hashing" | "consistenthashing" | "consistent_hashing" => "consistent-hashing",
+        "sticky-sessions" | "stickysessions" | "sticky_sessions" => "sticky-sessions",
+        "random" => "random",
+        "lowest-delay" | "lowestdelay" | "lowest_delay" | "least-ping" | "leastping" => {
+            "lowest-delay"
+        }
+        "pool" => "pool",
+        "first-alive" | "firstalive" | "first_alive" | "fallback" => DEFAULT_PROXY_FIRST_ALIVE,
+        _ => "",
+    }
+}
 
 pub const DEFAULT_DNS_TTL: u32 = 60 * 60 * 24;
 pub const PROXY_USER: &str = "hiddify";
@@ -278,6 +317,10 @@ pub struct HiddifyOptions {
     pub keep_top_batch: i32,
     #[serde(default, rename = "keep-top-countries")]
     pub keep_top_countries: Vec<String>,
+    #[serde(default, rename = "keep-top-protocols")]
+    pub keep_top_protocols: Vec<String>,
+    #[serde(default, rename = "keep-top-transports")]
+    pub keep_top_transports: Vec<String>,
     #[serde(default, rename = "keep-top-pinned")]
     pub keep_top_pinned: Vec<String>,
     #[serde(default, rename = "keep-tags")]
@@ -362,7 +405,7 @@ pub struct HiddifyOptions {
     pub ipinfo_url: String,
 
     // Flattened RouteOptions
-    #[serde(default, rename = "resolve-destination")]
+    #[serde(default = "default_true", rename = "resolve-destination")]
     pub resolve_destination: bool,
     #[serde(default, rename = "ipv6-mode")]
     pub ipv6_mode: DomainStrategy,
@@ -406,7 +449,7 @@ impl HiddifyOptions {
             auto_redirect: true,
             connection_test_url: "http://cp.cloudflare.com/".to_string(),
             url_test_interval: 600,
-            resolve_destination: false,
+            resolve_destination: true,
             ipv6_mode: DomainStrategy::AsIs,
             bypass_lan: false,
             allow_connection_from_lan: false,

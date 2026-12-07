@@ -23,13 +23,16 @@ use crate::proto::adminbgservice::hiddify_admin_bg_server::HiddifyAdminBgServer;
 use crate::proto::hcommon::{Empty, Response as HResponse, ResponseCode};
 use crate::proto::hcore::core_server::{Core, CoreServer};
 use crate::proto::hcore::{
-    AdminBgServiceDecision, ChangeHiddifySettingsRequest, CloseRequest, CoreInfoResponse,
-    CrashReportList, DeepSearchRequest, EnsureAdminBgServiceEvent, EnsureAdminBgServiceRequest,
-    ExportDiagnosticsRequest, ExportDiagnosticsResponse, FetchUrlRequest, FetchUrlResponse,
-    GenerateWarpConfigRequest, IsAdminResponse, LanipResponse, LogLevel, LogMessage, LogRequest,
-    NeedAdminBgServiceRequest, NeedAdminBgServiceResponse, OutboundGroupList, ParseRequest,
-    ParseResponse, SelectOutboundRequest, SetSystemProxyEnabledRequest, SetupMode, SetupRequest,
-    SpeedTestRequest, StartRequest, SystemInfo, SystemProxyStatus, UrlTestRequest, WarpAccount,
+    AdminBgServiceDecision, ChangeHiddifySettingsRequest, CloseRequest, ConfigEncryptRequest,
+    ConfigEncryptResponse, ConfigInspectRequest, ConfigInspectResponse, CoreInfoResponse,
+    CrashReportList, DeepSearchRequest, EncodifyDecodeRequest, EncodifyDecodeResponse,
+    EncodifyEncodeRequest, EncodifyEncodeResponse, EnsureAdminBgServiceEvent,
+    EnsureAdminBgServiceRequest, ExportDiagnosticsRequest, ExportDiagnosticsResponse,
+    FetchUrlRequest, FetchUrlResponse, GenerateWarpConfigRequest, IsAdminResponse, LanipResponse,
+    LogLevel, LogMessage, LogRequest, NeedAdminBgServiceRequest, NeedAdminBgServiceResponse,
+    OutboundGroupList, ParseRequest, ParseResponse, SelectOutboundRequest, ServiceCheckReport,
+    ServiceCheckRequest, SetSystemProxyEnabledRequest, SetupMode, SetupRequest, SpeedTestRequest,
+    StartRequest, SystemInfo, SystemProxyStatus, UrlTestRequest, WarpAccount,
     WarpGenerationResponse, WarpWireguardConfig,
 };
 use crate::proto::hello::hello_server::{Hello, HelloServer};
@@ -513,6 +516,9 @@ impl Core for CoreGrpcService {
                 response_code: ResponseCode::Failed as i32,
                 content: String::new(),
                 message: err,
+                protection: 0,
+                has_password: false,
+                need_password: false,
             })),
         }
     }
@@ -887,6 +893,58 @@ impl Core for CoreGrpcService {
             code: ResponseCode::Ok as i32,
             message: String::new(),
         }))
+    }
+
+    type CheckServicesStream = BoxStream<ServiceCheckReport>;
+
+    async fn check_services(
+        &self,
+        request: Request<ServiceCheckRequest>,
+    ) -> Result<Response<Self::CheckServicesStream>, Status> {
+        let box_inst = self
+            .mgr
+            .box_instance()
+            .ok_or_else(|| Status::failed_precondition("core is not running"))?;
+        let tag = request.into_inner().tag;
+        let (tx, rx) = mpsc::channel(32);
+        crate::service_check::spawn_service_check(box_inst, tag, tx);
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn encodify_encode(
+        &self,
+        request: Request<EncodifyEncodeRequest>,
+    ) -> Result<Response<EncodifyEncodeResponse>, Status> {
+        Ok(Response::new(crate::protect::handle_encodify_encode(
+            &request.into_inner(),
+        )))
+    }
+
+    async fn encodify_decode(
+        &self,
+        request: Request<EncodifyDecodeRequest>,
+    ) -> Result<Response<EncodifyDecodeResponse>, Status> {
+        Ok(Response::new(crate::protect::handle_encodify_decode(
+            &request.into_inner(),
+        )))
+    }
+
+    async fn config_encrypt(
+        &self,
+        request: Request<ConfigEncryptRequest>,
+    ) -> Result<Response<ConfigEncryptResponse>, Status> {
+        Ok(Response::new(crate::protect::handle_config_encrypt(
+            &request.into_inner(),
+        )))
+    }
+
+    async fn config_inspect(
+        &self,
+        request: Request<ConfigInspectRequest>,
+    ) -> Result<Response<ConfigInspectResponse>, Status> {
+        Ok(Response::new(crate::protect::handle_config_inspect(
+            &request.into_inner(),
+        )))
     }
 }
 
