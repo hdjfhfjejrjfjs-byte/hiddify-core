@@ -469,7 +469,11 @@ impl CoreManager {
             let defaults = HiddifyOptions::default_hiddify_options();
             self.apply_log_level(&defaults.log_level);
             *self.hiddify_options.write() = defaults;
-            return Ok(self.last_core_info.read().clone());
+            // Upstream Go `v2/hcore/buildconfighelper.go` returns `&CoreInfoResponse{}`
+            // (`MessageType::Empty`); returning `last_core_info` would replay a stale
+            // `START_SERVICE` / `ERROR_BUILDING_CONFIG` failure on every subsequent
+            // `ChangeHiddifySettings` call and block recovery.
+            return Ok(CoreInfoResponse::default());
         }
         if persist {
             let wd = self.paths.read().working_dir.clone();
@@ -551,7 +555,7 @@ impl CoreManager {
         }
 
         *self.hiddify_options.write() = parsed;
-        Ok(self.last_core_info.read().clone())
+        Ok(CoreInfoResponse::default())
     }
 
     pub async fn parse_config(&self, req: &ParseRequest) -> Result<ParseResponse, String> {
@@ -1958,8 +1962,11 @@ mod log_level_tests {
         assert_eq!(core_log_level("unknown"), LogLevel::Info);
     }
 
+    static GLOBAL_CORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_log_level_ends_in_the_core_and_replaced_settings_cancel_old_timer() {
+        let _lock = GLOBAL_CORE_TEST_LOCK.lock();
         let core = Arc::clone(global_core());
 
         // 1. Future expiration reverts trace -> warn automatically
@@ -2023,5 +2030,35 @@ mod log_level_tests {
         // Cleanup back to defaults
         core.change_hiddify_settings(&ChangeHiddifySettingsRequest::default(), false)
             .unwrap();
+    }
+
+    #[test]
+    fn test_change_hiddify_settings_does_not_replay_stale_start_service_error() {
+        let _lock = GLOBAL_CORE_TEST_LOCK.lock();
+        let core = Arc::clone(global_core());
+        core.set_core_status(
+            CoreStates::Stopped,
+            MessageType::StartService,
+            "start clash_api: Address already in use (os error 48)",
+        );
+
+        let resp_json = core
+            .change_hiddify_settings(
+                &ChangeHiddifySettingsRequest {
+                    hiddify_settings_json: r#"{"log-level":"info"}"#.to_string(),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(resp_json.message_type, MessageType::Empty as i32);
+        assert!(resp_json.message.is_empty());
+
+        let resp_empty = core
+            .change_hiddify_settings(&ChangeHiddifySettingsRequest::default(), false)
+            .unwrap();
+        assert_eq!(resp_empty.message_type, MessageType::Empty as i32);
+        assert!(resp_empty.message.is_empty());
+
+        core.set_core_status(CoreStates::Stopped, MessageType::Empty, "");
     }
 }
