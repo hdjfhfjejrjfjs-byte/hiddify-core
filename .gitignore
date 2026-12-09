@@ -36,4 +36,11 @@ node_modules
 
 # Standardized OS & build hygiene
 ._*
+.env
+.env.*
+/.omc/
+*.orig
+*.rej
+*.tmp
+*.a
 /rust/vendor/*/Cargo.lock
