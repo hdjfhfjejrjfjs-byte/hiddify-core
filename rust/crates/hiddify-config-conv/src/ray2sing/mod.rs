@@ -85,6 +85,8 @@ fn process_single_config(config: &str, _use_xray_when_possible: bool) -> Result<
         OutEnd::Outbound(protocols::tuic_singbox(config)?)
     } else if config.starts_with("juicity://") {
         OutEnd::Outbound(protocols::juicity_singbox(config)?)
+    } else if config.starts_with("gooserelay://") {
+        OutEnd::Outbound(protocols::gooserelay_singbox(config)?)
     } else if config.starts_with("sq://") || config.starts_with("shadowquic://") {
         OutEnd::Outbound(protocols::shadowquic_singbox(config)?)
     } else if config.starts_with("hysteria://") {
@@ -301,5 +303,55 @@ mod shadowquic_tests {
         assert_eq!(ob["udp_over_stream"], true);
         assert_eq!(ob["server_name"], "example.com");
         assert_eq!(ob["alpn"], serde_json::json!(["h3", "h2"]));
+
+        let link2 = "shadowquic://user:pass@sq.example.com?sni=www.example.com&udp_mode=datagram&cc=BBR";
+        let val2 = generate_config_lite(link2, false).expect("parse shadowquic:// datagram link");
+        let ob2 = &val2["outbounds"][0];
+        assert_eq!(ob2["server_port"], 443);
+        assert!(ob2.get("udp_over_stream").is_none());
+        assert!(ob2.get("zero_rtt_handshake").is_none());
+        assert_eq!(ob2["congestion_control"], "bbr");
+
+        assert!(
+            protocols::shadowquic_singbox("sq://user@sq.example.com:443?sni=www.example.com")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_snell_v5_and_gooserelay_links() {
+        let snell_v5 = "snell://psk1@203.0.113.10:8443?version=5&obfs=tls&obfs-host=example.com#s5";
+        let sv = generate_config_lite(snell_v5, false).expect("parse snell v5");
+        let sob = &sv["outbounds"][0];
+        assert_eq!(sob["type"], "snell");
+        assert_eq!(sob["version"], 4);
+        assert_eq!(sob["psk"], "psk1");
+        assert_eq!(sob["obfs_mode"], "tls");
+        assert_eq!(sob["obfs_host"], "example.com");
+
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let goose1 = format!(
+            "gooserelay://{key}@216.239.38.120:443?script=AKfyc1,AKfyc2&sni=www.google.com,mail.google.com#my%20goose"
+        );
+        let gv1 = generate_config_lite(&goose1, false).expect("parse full gooserelay link");
+        let gob1 = &gv1["outbounds"][0];
+        assert_eq!(gob1["type"], "gooserelay");
+        assert!(gob1["tag"].as_str().unwrap().starts_with("my goose"));
+        assert_eq!(gob1["tunnel_key"], key);
+        assert_eq!(gob1["google_host"], "216.239.38.120:443");
+        assert_eq!(gob1["script_keys"], serde_json::json!(["AKfyc1", "AKfyc2"]));
+        assert_eq!(
+            gob1["sni"],
+            serde_json::json!(["www.google.com", "mail.google.com"])
+        );
+
+        let goose_short = format!(
+            "gooserelay://{key}@?script=https://script.google.com/macros/s/AKfyc1/exec#g1"
+        );
+        let gv2 = generate_config_lite(&goose_short, false).expect("parse short gooserelay link");
+        let gob2 = &gv2["outbounds"][0];
+        assert!(gob2.get("google_host").is_none());
+        assert_eq!(gob2["tunnel_key"], key);
+        assert_eq!(gob2["script_keys"], serde_json::json!(["AKfyc1"]));
     }
 }

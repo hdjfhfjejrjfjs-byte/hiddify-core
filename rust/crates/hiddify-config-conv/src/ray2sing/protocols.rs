@@ -6,8 +6,8 @@
 
 use super::common::{
     apply_dialer_options, format_go_duration_ns, get_one_of, get_one_of_default,
-    get_reality_options, get_tls_options, is_ip_only, normalize_str, parse_go_url, parse_url,
-    split_list, to_bool, to_int, to_u16, warp_duration_ns,
+    get_reality_options, get_tls_options, is_ip_only, join_host_port, normalize_str, parse_go_url,
+    parse_url, split_list, to_bool, to_int, to_u16, warp_duration_ns,
 };
 use super::finalmask::finalmask_param;
 use serde_json::{json, Map, Value};
@@ -608,35 +608,42 @@ pub fn juicity_singbox(juicity_url: &str) -> Result<Map<String, Value>, String> 
 }
 
 // ============================================================================
-// ShadowQUIC (sq://user:pass@host:port?sni=...&alpn=...&udp_over_stream=1#tag)
+// ShadowQUIC (h_shadowquic.go) & GooseRelay (gooserelay.go)
 // ============================================================================
 
 pub fn shadowquic_singbox(sq_url: &str) -> Result<Map<String, Value>, String> {
     let u = parse_url(sq_url, 443)?;
-    let mut sni = get_one_of_default(&u.params, "", &["sni", "server_name", "peer"]);
-    if sni.is_empty() && !is_ip_only(&u.hostname) {
-        sni = u.hostname.clone();
+    if u.username.is_empty() || u.password.is_empty() {
+        return Err("shadowquic: missing username or password".to_string());
     }
-    let cc = get_one_of_default(&u.params, "", &["congestion_control", "congestioncontrol", "cc"]);
-    let udp_over_stream = to_bool(
-        &get_one_of_default(&u.params, "1", &["udp_over_stream", "udpoverstream", "uos"]),
-        true,
-    );
-    let zero_rtt = to_bool(
-        &get_one_of_default(&u.params, "", &["zero_rtt_handshake", "zero_rtt", "zerortt"]),
-        false,
-    );
+    let sni = get_one_of_default(&u.params, "", &["sni", "server_name", "peer"]);
+    let cc = get_one_of_default(
+        &u.params,
+        "",
+        &["congestion_control", "congestioncontrol", "cc"],
+    )
+    .to_lowercase();
+    let udp_over_stream = if let Some(mode) = get_one_of(&u.params, &["udp_mode", "udpmode"]) {
+        !mode.eq_ignore_ascii_case("datagram")
+    } else {
+        to_bool(
+            &get_one_of_default(
+                &u.params,
+                "1",
+                &["udp_over_stream", "udpoverstream", "uos"],
+            ),
+            true,
+        )
+    };
+    let zero_rtt = get_one_of(&u.params, &["zero_rtt", "zero_rtt_handshake", "zerortt"])
+        .is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
 
     let mut out = Map::new();
     out.insert("type".to_string(), Value::String("shadowquic".to_string()));
     out.insert("tag".to_string(), Value::String(u.name.clone()));
     u.apply_server_options(&mut out);
-    if !u.username.is_empty() {
-        out.insert("username".to_string(), Value::String(u.username));
-    }
-    if !u.password.is_empty() {
-        out.insert("password".to_string(), Value::String(u.password));
-    }
+    out.insert("username".to_string(), Value::String(u.username));
+    out.insert("password".to_string(), Value::String(u.password));
     if !sni.is_empty() {
         out.insert("server_name".to_string(), Value::String(sni));
     }
@@ -660,6 +667,54 @@ pub fn shadowquic_singbox(sq_url: &str) -> Result<Map<String, Value>, String> {
     }
     if zero_rtt {
         out.insert("zero_rtt_handshake".to_string(), Value::Bool(true));
+    }
+    Ok(out)
+}
+
+fn goose_relay_script_ids(value: &str) -> Vec<String> {
+    let mut ids = split_list(value);
+    for id in &mut ids {
+        if let Some((_, after)) = id.split_once("/macros/s/") {
+            let extracted = after.split('/').next().unwrap_or(after);
+            *id = extracted.to_string();
+        }
+    }
+    ids
+}
+
+pub fn gooserelay_singbox(link: &str) -> Result<Map<String, Value>, String> {
+    let u = parse_url(link, 443)?;
+    let parsed = parse_go_url(link)?;
+    let mut tunnel_key = get_one_of_default(&u.params, "", &["key", "tunnel_key"]);
+    if tunnel_key.is_empty() && !parsed.username.is_empty() {
+        tunnel_key = parsed.username;
+    }
+    let tunnel_key = tunnel_key.trim().to_string();
+    let mut google_host = get_one_of_default(&u.params, "", &["google_host"]);
+    if google_host.is_empty() && !u.hostname.is_empty() {
+        google_host = join_host_port(&u.hostname, &u.port.to_string());
+    }
+    let script_keys = goose_relay_script_ids(&get_one_of_default(
+        &u.params,
+        "",
+        &["script", "scripts", "script_keys", "script_key"],
+    ));
+    let sni = split_list(&get_one_of_default(&u.params, "", &["sni"]));
+
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::String("gooserelay".to_string()));
+    out.insert("tag".to_string(), Value::String(u.name));
+    if !script_keys.is_empty() {
+        out.insert("script_keys".to_string(), json!(script_keys));
+    }
+    if !tunnel_key.is_empty() {
+        out.insert("tunnel_key".to_string(), Value::String(tunnel_key));
+    }
+    if !google_host.is_empty() {
+        out.insert("google_host".to_string(), Value::String(google_host));
+    }
+    if !sni.is_empty() {
+        out.insert("sni".to_string(), json!(sni));
     }
     Ok(out)
 }
@@ -730,7 +785,10 @@ pub fn snell_singbox(snell_url: &str) -> Result<Map<String, Value>, String> {
     } else if user_key.is_empty() && !u.username.is_empty() {
         user_key = u.username.clone();
     }
-    let version = to_int(&get_one_of_default(&u.params, "4", &["version"]));
+    let mut version = to_int(&get_one_of_default(&u.params, "4", &["version"]));
+    if version == 5 {
+        version = 4;
+    }
 
     let mut out = Map::new();
     out.insert("type".to_string(), Value::String("snell".to_string()));

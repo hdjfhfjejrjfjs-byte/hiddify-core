@@ -499,6 +499,7 @@ pub fn build_dns(
         Value::String(DNS_MULTI_REMOTE_TAG.to_string()),
     );
     dns.insert("disable_expire".to_string(), Value::Bool(true));
+    dns.insert("reverse_mapping".to_string(), Value::Bool(true));
     insert_bool_true(
         &mut dns,
         "independent_cache",
