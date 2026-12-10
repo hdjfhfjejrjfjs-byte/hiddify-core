@@ -710,6 +710,9 @@ pub fn build_routing_and_dns_rules(
         "auto_detect_interface",
         (!ctx.is_android() && !ctx.is_ios()) && (hopt.enable_tun || hopt.enable_tun_service),
     );
+    if ctx.os == "linux" && (ctx.is_admin || hopt.enable_tun || hopt.enable_tun_service) {
+        route.insert("default_mark".to_string(), Value::from(0x2024u32));
+    }
     route.insert(
         "default_domain_resolver".to_string(),
         Value::Object(default_resolver),

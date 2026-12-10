@@ -81,11 +81,11 @@ pub struct HiddifyApplePlatformCallbacks {
 unsafe impl Send for HiddifyApplePlatformCallbacks {}
 unsafe impl Sync for HiddifyApplePlatformCallbacks {}
 
-static NEXT_LISTENER_ID: AtomicUsize = AtomicUsize::new(1);
+pub(crate) static NEXT_LISTENER_ID: AtomicUsize = AtomicUsize::new(1);
 static ACTIVE_LISTENERS: OnceLock<Mutex<HashMap<usize, Arc<dyn InterfaceUpdateListener>>>> =
     OnceLock::new();
 
-fn listener_registry() -> &'static Mutex<HashMap<usize, Arc<dyn InterfaceUpdateListener>>> {
+pub(crate) fn listener_registry() -> &'static Mutex<HashMap<usize, Arc<dyn InterfaceUpdateListener>>> {
     ACTIVE_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -145,7 +145,7 @@ fn to_route_prefix(net: &IpNet) -> SerializedRoutePrefix {
     }
 }
 
-fn serialize_tun_options(opts: &TunInboundOptions) -> String {
+pub(crate) fn serialize_tun_options(opts: &TunInboundOptions) -> String {
     let mut v4_addrs = Vec::new();
     let mut v6_addrs = Vec::new();
     for net in opts.address.iter().chain(opts.inet4_address.iter()).chain(opts.inet6_address.iter()) {

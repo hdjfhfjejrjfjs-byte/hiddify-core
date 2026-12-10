@@ -194,6 +194,11 @@ pub fn normalize_singbox_config(structured: Value, full_config: bool) -> Result<
             } else if full_config {
                 json_obj = tmp;
             } else {
+                if let Some(enc) = tmp.get("_hiddify_enc_header") {
+                    if !enc.is_null() {
+                        json_obj.insert("_hiddify_enc_header".to_string(), enc.clone());
+                    }
+                }
                 if let Some(ob) = tmp.get("outbounds") {
                     if !ob.is_null() {
                         json_obj.insert("outbounds".to_string(), ob.clone());

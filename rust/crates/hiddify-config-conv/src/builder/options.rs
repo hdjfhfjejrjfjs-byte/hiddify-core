@@ -333,6 +333,8 @@ pub struct HiddifyOptions {
     pub tls_tricks: TLSTricks,
     #[serde(default, rename = "enable-ntp")]
     pub enable_ntp: bool,
+    #[serde(default, rename = "certificate-store")]
+    pub certificate_store: String,
     #[serde(default, rename = "use-system-tls-engine")]
     pub use_system_tls_engine: Option<bool>,
 

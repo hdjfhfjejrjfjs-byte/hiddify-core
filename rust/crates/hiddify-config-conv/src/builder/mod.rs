@@ -240,6 +240,13 @@ fn set_log(out: &mut Map<String, Value>, opt: &HiddifyOptions) {
     out.insert("log".to_string(), Value::Object(log));
 }
 
+fn set_certificate(out: &mut Map<String, Value>, opt: &HiddifyOptions) {
+    let store = opt.certificate_store.trim().to_ascii_lowercase();
+    if matches!(store.as_str(), "mozilla" | "chrome" | "none") {
+        out.insert("certificate".to_string(), json!({ "store": store }));
+    }
+}
+
 /// Builds the full sing-box configuration JSON from a parsed sing-box JSON profile,
 /// `HiddifyOptions`, and `BuildContext`. Mirrors `config.BuildConfig` in `v2/config/builder.go`.
 pub fn build_config(
@@ -272,6 +279,7 @@ pub fn build_config(
     set_experimental(&mut out, &mut adapted, ctx);
     declare_ipv6_from_input(&mut out, &input);
     set_log(&mut out, &adapted);
+    set_certificate(&mut out, &adapted);
 
     inbounds::append_inbounds(&mut inbounds_vec, &adapted, ctx);
     if !inbounds_vec.is_empty() {
@@ -310,6 +318,9 @@ pub fn build_config(
     ordered.insert("route".to_string(), route_val);
     if let Some(v) = out.remove("experimental") {
         ordered.insert("experimental".to_string(), v);
+    }
+    if let Some(v) = out.remove("certificate") {
+        ordered.insert("certificate".to_string(), v);
     }
 
     let config_json = serde_json::to_string(&Value::Object(ordered))

@@ -388,3 +388,24 @@ fn global_blocklist_emitted_in_route_with_reverse_mapping_and_zero_blocking_reso
         "global blocklist IP/ASN rules must use zero-blocking cache-first checks instead of forcing global sync DNS resolve"
     );
 }
+
+#[test]
+fn certificate_store_and_linux_default_mark_are_emitted() {
+    let mut opt = HiddifyOptions::from_json_with_defaults(
+        r#"{"certificate-store":"mozilla","enable-tun":true}"#,
+    )
+    .unwrap();
+    let mut linux_ctx = base_ctx();
+    linux_ctx.os = "linux".to_string();
+    linux_ctx.is_admin = true;
+
+    let built = build_config(&one_proxy_json(), &opt, &linux_ctx).unwrap();
+    let doc: Value = serde_json::from_str(&built.config_json).unwrap();
+    assert_eq!(doc["certificate"]["store"], "mozilla");
+    assert_eq!(doc["route"]["default_mark"], 0x2024u32);
+
+    opt.certificate_store = "system".to_string();
+    let built_sys = build_config(&one_proxy_json(), &opt, &base_ctx()).unwrap();
+    let doc_sys: Value = serde_json::from_str(&built_sys.config_json).unwrap();
+    assert!(doc_sys.get("certificate").is_none());
+}

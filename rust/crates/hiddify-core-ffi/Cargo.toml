@@ -10,10 +10,6 @@ name = "hiddify_core_rs"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
-name = "hiddify-core-rs"
-path = "src/bin/hiddify-core-rs.rs"
-
-[[bin]]
 name = "hiddify-admin"
 path = "src/bin/hiddify-admin.rs"
 
@@ -22,13 +18,9 @@ name = "hiddify-cli"
 path = "src/bin/hiddify-cli.rs"
 
 [dependencies]
-base64 = "0.22"
-hiddify-config-conv = { path = "../hiddify-config-conv" }
 hiddify-core-runtime = { path = "../hiddify-core-runtime" }
-hiddify-diagnostics = { path = "../hiddify-diagnostics" }
 hiddify-net = { path = "../../../hiddify-sing-box/rust/crates/hiddify-net" }
 hiddify-service-ctl = { path = "../hiddify-service-ctl" }
-hiddify-warp = { path = "../hiddify-warp" }
 ipnet = "2"
 libc = "0.2"
 libbox = { path = "../../../hiddify-sing-box/crates/libbox" }

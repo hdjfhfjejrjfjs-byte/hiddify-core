@@ -122,7 +122,11 @@ webui:
 # ==============================================================================
 # Apple XCFramework & Desktop Builders (Pure Rust + Parallel Multi-Core)
 # ==============================================================================
-.PHONY: ios ios-full macos-tunnel macos macos-lite macos-amd64 macos-arm64
+.PHONY: android ios ios-full macos-tunnel macos macos-lite macos-amd64 macos-arm64
+
+android:
+	chmod +x ./android/build_aar.sh && \
+	env $(RUST_BUILD_ENV) JOBS="$(strip $(JOBS))" ./android/build_aar.sh "$(BINDIR)/$(LIBNAME).aar"
 
 ios: $(IOS_RUST_DEPS)
 	chmod +x ./apple/build_xcframework.sh && \

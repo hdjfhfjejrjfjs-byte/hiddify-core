@@ -676,6 +676,27 @@ fn build_bridge_tunnel_json(
         other => other,
     };
     let default_iface = routed_vpn_interface();
+    let mut route_obj = json!({
+        "auto_detect_interface": true,
+        "default_interface": default_iface,
+        "final": "socks-out",
+        "rules": [{
+            "process_name": [
+                "Hiddify.exe",
+                "Hiddify",
+                "HiddifyCli",
+                "HiddifyCli.exe",
+                "HiddifyCore.exe"
+            ],
+            "action": "route",
+            "outbound": "direct-out"
+        }]
+    });
+    if cfg!(target_os = "linux") {
+        if let Some(map) = route_obj.as_object_mut() {
+            map.insert("default_mark".to_string(), json!(0x2024u32));
+        }
+    }
     let doc = json!({
         "log": { "level": "warn" },
         "inbounds": [{
@@ -703,22 +724,7 @@ fn build_bridge_tunnel_json(
                 "tag": "direct-out",
             }
         ],
-        "route": {
-            "auto_detect_interface": true,
-            "default_interface": default_iface,
-            "final": "socks-out",
-            "rules": [{
-                "process_name": [
-                    "Hiddify.exe",
-                    "Hiddify",
-                    "HiddifyCli",
-                    "HiddifyCli.exe",
-                    "HiddifyCore.exe"
-                ],
-                "action": "route",
-                "outbound": "direct-out"
-            }]
-        }
+        "route": route_obj
     });
     serde_json::to_string(&doc).unwrap_or_else(|_| "{}".to_string())
 }
