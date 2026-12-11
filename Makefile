@@ -79,7 +79,12 @@ RUST_BUILD_ENV = PATH="$$HOME/.cargo/bin:$$PATH" \
 	PSIPHON_CONFIG_ENCRYPTED="$(strip $(PSIPHON_CONFIG_ENCRYPTED))" \
 	DIAGNOSTICS_PUBLIC_KEY="$(strip $(DIAGNOSTICS_PUBLIC_KEY))"
 
-EXE_EXT := $(shell case "$$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) printf '.exe' ;; esac)
+UNAME_S := $(shell uname -s 2>/dev/null)
+ifneq ($(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)),)
+EXE_EXT := .exe
+else
+EXE_EXT :=
+endif
 STRIP_UNWIND_BIN = ./rust/target/strip-macho-unwind$(EXE_EXT)
 
 IOS_TARGET ?= ios
