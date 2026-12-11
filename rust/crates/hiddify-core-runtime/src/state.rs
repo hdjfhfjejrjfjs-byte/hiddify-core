@@ -18,7 +18,7 @@ use hiddify_diagnostics::archive::{
 };
 use hiddify_service_ctl::elevate::{is_admin, tun_allowed};
 use hiddify_service_ctl::host_net::{
-    find_lan_ip, host_has_ipv4, host_interfaces_summary, prepare_router_host,
+    enable_system_proxy, find_lan_ip, host_has_ipv4, host_interfaces_summary, prepare_router_host,
     restore_router_host, restore_system_proxy,
 };
 use libbox::{
@@ -122,10 +122,14 @@ static GLOBAL_CORE: OnceLock<Arc<CoreManager>> = OnceLock::new();
 pub fn global_core() -> &'static Arc<CoreManager> {
     GLOBAL_CORE.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_stack_size(8 * 1024 * 1024)
-            .thread_name("hiddify-core-rt")
+        let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+        rt_builder.enable_all().thread_name("hiddify-core-rt");
+        if cfg!(target_os = "ios") {
+            rt_builder.worker_threads(2).thread_stack_size(1024 * 1024);
+        } else {
+            rt_builder.thread_stack_size(8 * 1024 * 1024);
+        }
+        let rt = rt_builder
             .build()
             .expect("initialize hiddify-core tokio runtime");
         let (core_info_tx, _) = broadcast::channel(128);
@@ -426,11 +430,7 @@ impl CoreManager {
 
         // Clean leftover system proxy from a previous crashed run (desktop modes)
         if !cfg!(target_os = "ios") && !cfg!(target_os = "android") && mode != SetupMode::Old {
-            if let Some(prev_addr) = get_string_setting(&working_dir, "lastSystemProxyAddress") {
-                if !prev_addr.is_empty() {
-                    let _ = restore_system_proxy(&prev_addr);
-                }
-            }
+            self.cleanup_leftover_system_proxy(&working_dir);
         }
 
         // Start gRPC server when `mode != OLD`
@@ -620,11 +620,13 @@ impl CoreManager {
         let parsed_json = parse_and_validate_profile(&plain_bytes, &hopt).await?;
 
         let is_full_protected = protection == crate::proto::hcore::Protection::Full && !req.unlock;
+        let is_fields_protected =
+            protection == crate::proto::hcore::Protection::Fields && !req.unlock;
         if !req.config_path.is_empty() {
             if let Some(parent) = Path::new(&req.config_path).parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let bytes_to_store = if is_full_protected {
+            let bytes_to_store = if is_full_protected || is_fields_protected {
                 raw_bytes.as_slice()
             } else {
                 parsed_json.as_bytes()
@@ -637,6 +639,8 @@ impl CoreManager {
             response_code: ResponseCode::Ok as i32,
             content: if is_full_protected {
                 String::new()
+            } else if is_fields_protected {
+                String::from_utf8_lossy(&raw_bytes).into_owned()
             } else {
                 parsed_json
             },
@@ -730,19 +734,20 @@ impl CoreManager {
             }
         };
 
-        let (mut built_json, delegated_proxy) = match self.build_running_config_json(&req).await {
-            Ok(v) => v,
-            Err(e) => {
-                let r = self.set_core_status(
-                    CoreStates::Stopped,
-                    MessageType::ErrorBuildingConfig,
-                    &e,
-                );
-                self.notify_unexpected_stop(MessageType::ErrorBuildingConfig, &e);
-                let _ = r;
-                return Err(e);
-            }
-        };
+        let (mut built_json, delegated_proxy, local_proxy) =
+            match self.build_running_config_json(&req).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let r = self.set_core_status(
+                        CoreStates::Stopped,
+                        MessageType::ErrorBuildingConfig,
+                        &e,
+                    );
+                    self.notify_unexpected_stop(MessageType::ErrorBuildingConfig, &e);
+                    let _ = r;
+                    return Err(e);
+                }
+            };
 
         if cancel.is_cancelled() {
             let r = self.set_core_status(
@@ -792,11 +797,18 @@ impl CoreManager {
 
         let plat = self.platform_interface.read().clone();
         let ss = StartedService::new(plat, oom_limit > 0, oom_limit);
+        let ss_cancel = Arc::clone(&ss);
+        let cancel_watch = cancel.clone();
+        let interrupt_guard = tokio::spawn(async move {
+            cancel_watch.cancelled().await;
+            ss_cancel.interrupt_start();
+        });
         let mut start_res = ss.start_or_reload_service(&built_json, None).await;
 
         // Graceful fallback without `auto_redirect` if Linux nftables/iptables is unavailable
         if let Err(ref err_msg) = start_res {
-            if !router_mode
+            if !cancel.is_cancelled()
+                && !router_mode
                 && (err_msg.contains("auto_redirect")
                     || err_msg.contains("nft")
                     || err_msg.contains("iptables"))
@@ -814,6 +826,7 @@ impl CoreManager {
                 }
             }
         }
+        interrupt_guard.abort();
 
         if let Err(err_msg) = start_res {
             if router_mode {
@@ -844,6 +857,28 @@ impl CoreManager {
                 MessageType::InstanceNotStarted,
                 "start cancelled",
             ));
+        }
+
+        if !local_proxy.address.is_empty() {
+            if let Err(err_msg) = self.apply_local_system_proxy(&wd, &local_proxy, !hopt.enable_tun)
+            {
+                let _ = ss.close_service().await;
+                if router_mode {
+                    let saved = self.router_saved_sysctl.lock().take();
+                    restore_router_host(saved);
+                    self.router_mode_active.store(false, Ordering::Release);
+                }
+                self.emit_log(
+                    LogLevel::Error,
+                    LogType::Core,
+                    format!("set system proxy failed: {err_msg}"),
+                );
+                self.set_core_status(CoreStates::Stopped, MessageType::StartService, &err_msg);
+                self.notify_unexpected_stop(MessageType::StartService, &err_msg);
+                return Err(err_msg);
+            }
+        } else {
+            self.clear_local_system_proxy(&wd);
         }
 
         *self.delegated_proxy.write() = delegated_proxy;
@@ -907,12 +942,8 @@ impl CoreManager {
             let saved = self.router_saved_sysctl.lock().take();
             restore_router_host(saved);
         }
-        if self.system_proxy_applied.swap(false, Ordering::AcqRel) {
-            let addr = self.last_system_proxy_addr.read().clone();
-            if !addr.is_empty() {
-                let _ = restore_system_proxy(&addr);
-            }
-        }
+        let wd = self.paths.read().working_dir.clone();
+        self.clear_local_system_proxy(&wd);
         *self.delegated_proxy.write() = DelegatedProxyInfo::default();
         self.speed_mgr.mark_cached_on_stop();
         Ok(self.set_core_status(CoreStates::Stopped, MessageType::Empty, ""))
@@ -952,7 +983,8 @@ impl CoreManager {
         };
 
         let resolved = self.load_or_resolve_start_request(req)?;
-        let (built_json, delegated_proxy) = self.build_running_config_json(&resolved).await?;
+        let (built_json, delegated_proxy, local_proxy) =
+            self.build_running_config_json(&resolved).await?;
         let new_opts = SingBoxOptions::from_jsonc_str(&built_json)
             .map_err(|e| format!("decode hot-reload options: {e}"))?;
 
@@ -974,6 +1006,11 @@ impl CoreManager {
                     wd.join("data").join("current-config.json"),
                     built_json.as_bytes(),
                 );
+                if local_proxy.address.is_empty() {
+                    self.clear_local_system_proxy(&wd);
+                } else {
+                    let _ = self.apply_local_system_proxy(&wd, &local_proxy, false);
+                }
                 *self.delegated_proxy.write() = delegated_proxy;
                 let run_cancel = self.run_cancel.lock().clone();
                 let restored = if let Some(inst) = ss.instance() {
@@ -1415,10 +1452,132 @@ impl CoreManager {
         );
     }
 
+    fn cleanup_leftover_system_proxy(&self, working_dir: &Path) {
+        if working_dir.as_os_str().is_empty() {
+            return;
+        }
+        let marker = working_dir.join("data").join("system-proxy.on");
+        if let Ok(content) = fs::read_to_string(&marker) {
+            for addr in content.split_whitespace() {
+                let _ = restore_system_proxy(addr);
+            }
+            let _ = fs::remove_file(&marker);
+        }
+        if let Some(prev_addr) = get_string_setting(working_dir, "lastSystemProxyAddress") {
+            if !prev_addr.is_empty() {
+                let _ = restore_system_proxy(&prev_addr);
+                let _ = put_settings(
+                    working_dir,
+                    &[("lastSystemProxyAddress", SettingValue::String(String::new()))],
+                );
+            }
+        }
+    }
+
+    fn record_system_proxy_marker(&self, working_dir: &Path, address: &str) {
+        if working_dir.as_os_str().is_empty() {
+            return;
+        }
+        let marker = working_dir.join("data").join("system-proxy.on");
+        if address.is_empty() {
+            let _ = fs::remove_file(&marker);
+        } else {
+            if let Some(parent) = marker.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&marker, address.as_bytes());
+        }
+        let _ = put_settings(
+            working_dir,
+            &[(
+                "lastSystemProxyAddress",
+                SettingValue::String(address.to_string()),
+            )],
+        );
+    }
+
+    fn apply_local_system_proxy(
+        &self,
+        working_dir: &Path,
+        target: &DelegatedProxyInfo,
+        strict_fail: bool,
+    ) -> Result<(), String> {
+        if target.address.is_empty() {
+            return Ok(());
+        }
+        if self.system_proxy_applied.load(Ordering::Acquire) {
+            let prev = self.last_system_proxy_addr.read().clone();
+            if !prev.is_empty() && prev != target.address {
+                let _ = restore_system_proxy(&prev);
+            }
+        }
+        match enable_system_proxy(&target.address, target.support_socks) {
+            Ok(()) => {
+                *self.last_system_proxy_addr.write() = target.address.clone();
+                self.system_proxy_applied.store(true, Ordering::Release);
+                self.record_system_proxy_marker(working_dir, &target.address);
+                Ok(())
+            }
+            Err(err) => {
+                if strict_fail {
+                    Err(format!("set system proxy: {err}"))
+                } else {
+                    self.emit_log(
+                        LogLevel::Warning,
+                        LogType::Core,
+                        format!("set system proxy failed: {err}"),
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn clear_local_system_proxy(&self, working_dir: &Path) {
+        if self.system_proxy_applied.swap(false, Ordering::AcqRel) {
+            let addr = self.last_system_proxy_addr.read().clone();
+            if !addr.is_empty() {
+                let _ = restore_system_proxy(&addr);
+            }
+        }
+        self.record_system_proxy_marker(working_dir, "");
+    }
+
+    pub fn set_system_proxy_rpc(
+        &self,
+        is_enabled: bool,
+        address: &str,
+        support_socks: bool,
+    ) -> Result<(), String> {
+        let wd = self.paths.read().working_dir.clone();
+        if is_enabled {
+            let target_addr = if !address.is_empty() {
+                address.to_string()
+            } else {
+                self.last_system_proxy_addr.read().clone()
+            };
+            self.apply_local_system_proxy(
+                &wd,
+                &DelegatedProxyInfo {
+                    address: target_addr,
+                    support_socks,
+                },
+                true,
+            )
+        } else {
+            self.cleanup_leftover_system_proxy(&wd);
+            if !address.is_empty() {
+                let _ = restore_system_proxy(address);
+            }
+            self.clear_local_system_proxy(&wd);
+            Ok(())
+        }
+    }
+
     async fn build_running_config_json(
         &self,
         req: &StartRequest,
-    ) -> Result<(String, DelegatedProxyInfo), String> {
+    ) -> Result<(String, DelegatedProxyInfo, DelegatedProxyInfo), String> {
         let raw_bytes = if !req.config_content.is_empty() {
             req.config_content.as_bytes().to_vec()
         } else if !req.config_path.is_empty() {
@@ -1433,7 +1592,22 @@ impl CoreManager {
                 .map_err(|_| "raw config is not valid UTF-8".to_string())?;
             let _ = SingBoxOptions::from_jsonc_str(&text)
                 .map_err(|e| format!("parse raw sing-box config: {e}"))?;
-            return Ok((text, DelegatedProxyInfo::default()));
+            let mut local_proxy = DelegatedProxyInfo::default();
+            let mut out_text = text;
+            if let Ok(mut raw_val) = serde_json::from_str::<serde_json::Value>(&out_text) {
+                if let Some(op) = system_proxy_op(&mut raw_val, true) {
+                    if !op.address.is_empty() {
+                        local_proxy = DelegatedProxyInfo {
+                            address: op.address,
+                            support_socks: op.support_socks,
+                        };
+                        if let Ok(stripped) = serde_json::to_string_pretty(&raw_val) {
+                            out_text = stripped;
+                        }
+                    }
+                }
+            }
+            return Ok((out_text, DelegatedProxyInfo::default(), local_proxy));
         }
 
         let (raw_bytes, _, _) = crate::protect::open_protected_config(&raw_bytes, "", false)
@@ -1467,17 +1641,25 @@ impl CoreManager {
         }
 
         let mut delegated = DelegatedProxyInfo::default();
-        if let Some(op) = system_proxy_op(&mut root_val, hopt.delegate_system_proxy) {
-            if hopt.delegate_system_proxy && !op.address.is_empty() {
-                delegated = DelegatedProxyInfo {
-                    address: op.address,
-                    support_socks: op.support_socks,
-                };
+        let mut local_proxy = DelegatedProxyInfo::default();
+        if let Some(op) = system_proxy_op(&mut root_val, true) {
+            if !op.address.is_empty() {
+                if hopt.delegate_system_proxy {
+                    delegated = DelegatedProxyInfo {
+                        address: op.address,
+                        support_socks: op.support_socks,
+                    };
+                } else {
+                    local_proxy = DelegatedProxyInfo {
+                        address: op.address,
+                        support_socks: op.support_socks,
+                    };
+                }
             }
         }
 
         let final_json = serde_json::to_string_pretty(&root_val).map_err(|e| e.to_string())?;
-        Ok((final_json, delegated))
+        Ok((final_json, delegated, local_proxy))
     }
 
     pub fn read_system_info(&self, prev: Option<&SystemInfo>) -> SystemInfo {

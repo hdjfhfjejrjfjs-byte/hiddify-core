@@ -532,9 +532,11 @@ impl HiddifyAdminBg for AdminBgGrpcService {
             match self.start_full_core_locked(&req).await {
                 Ok(()) => {
                     eprintln!("adminbg: Start full-core succeeded");
+                    let dp = global_core().delegated_proxy.read().clone();
                     Ok(Response::new(AdminBgResponse {
                         message: "OK".to_string(),
-                        ..Default::default()
+                        system_proxy: dp.address,
+                        system_proxy_socks: dp.support_socks,
                     }))
                 }
                 Err(e) => {
@@ -569,9 +571,11 @@ impl HiddifyAdminBg for AdminBgGrpcService {
             Status::internal(e)
         })?;
         eprintln!("adminbg: Reload full-core succeeded");
+        let dp = global_core().delegated_proxy.read().clone();
         Ok(Response::new(AdminBgResponse {
             message: "OK".to_string(),
-            ..Default::default()
+            system_proxy: dp.address,
+            system_proxy_socks: dp.support_socks,
         }))
     }
 
@@ -587,9 +591,11 @@ impl HiddifyAdminBg for AdminBgGrpcService {
         self.start_full_core_locked(&req)
             .await
             .map(|()| {
+                let dp = global_core().delegated_proxy.read().clone();
                 Response::new(AdminBgResponse {
                     message: "OK".to_string(),
-                    ..Default::default()
+                    system_proxy: dp.address,
+                    system_proxy_socks: dp.support_socks,
                 })
             })
             .map_err(Status::internal)
@@ -635,6 +641,13 @@ impl HiddifyAdminBg for AdminBgGrpcService {
 
     async fn exit(&self, _request: Request<Empty>) -> Result<Response<AdminBgResponse>, Status> {
         let _ = self.close_running().await;
+        #[cfg(target_os = "windows")]
+        if windows_scm_request_stop() {
+            return Ok(Response::new(AdminBgResponse {
+                message: "OK".to_string(),
+                ..Default::default()
+            }));
+        }
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             std::process::exit(0);
@@ -805,6 +818,12 @@ pub fn run_admin_bg_daemon() -> Result<(), String> {
     );
 
     let mgr = global_core();
+    #[cfg(target_os = "windows")]
+    {
+        if run_windows_scm_if_service(&admin_bg, &cancel) {
+            return Ok(());
+        }
+    }
     mgr.rt.block_on(async move {
         #[cfg(unix)]
         {
@@ -833,4 +852,195 @@ pub fn run_admin_bg_daemon() -> Result<(), String> {
         cancel.cancel();
     });
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsScmContext {
+    stop_tok: CancelToken,
+    under_scm: AtomicBool,
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_SCM_CTX: OnceLock<WindowsScmContext> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn windows_scm_ctx() -> &'static WindowsScmContext {
+    WINDOWS_SCM_CTX.get_or_init(|| WindowsScmContext {
+        stop_tok: CancelToken::new(),
+        under_scm: AtomicBool::new(false),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_scm_request_stop() -> bool {
+    let ctx = windows_scm_ctx();
+    if ctx.under_scm.load(Ordering::Acquire) {
+        ctx.stop_tok.cancel();
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_scm_if_service(admin_bg: &AdminBgGrpcService, cancel: &CancelToken) -> bool {
+    use core::ffi::c_void;
+    use core::ptr;
+    use std::sync::atomic::AtomicIsize;
+
+    const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
+    const SERVICE_STOPPED: u32 = 0x0000_0001;
+    const SERVICE_STOP_PENDING: u32 = 0x0000_0003;
+    const SERVICE_RUNNING: u32 = 0x0000_0004;
+    const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
+    const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
+    const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+    const SERVICE_CONTROL_INTERROGATE: u32 = 0x0000_0004;
+    const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005;
+    const NO_ERROR: u32 = 0;
+    const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+    const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
+
+    #[repr(C)]
+    struct ServiceTableEntryW {
+        service_name: *const u16,
+        service_proc: Option<unsafe extern "system" fn(u32, *mut *mut u16)>,
+    }
+
+    #[repr(C)]
+    struct ServiceStatus {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+    }
+
+    type LphandlerFunctionEx =
+        Option<unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32>;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn StartServiceCtrlDispatcherW(service_start_table: *const ServiceTableEntryW) -> i32;
+        fn RegisterServiceCtrlHandlerExW(
+            service_name: *const u16,
+            handler_proc: LphandlerFunctionEx,
+            context: *mut c_void,
+        ) -> isize;
+        fn SetServiceStatus(status_handle: isize, service_status: *const ServiceStatus) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+
+    static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static SHUTDOWN_HOOK: OnceLock<Mutex<Option<(AdminBgGrpcService, CancelToken)>>> =
+        OnceLock::new();
+
+    unsafe fn report_state(state: u32, controls: u32, wait_hint: u32) {
+        let h = STATUS_HANDLE.load(Ordering::Acquire);
+        if h == 0 {
+            return;
+        }
+        let st = ServiceStatus {
+            service_type: SERVICE_WIN32_OWN_PROCESS,
+            current_state: state,
+            controls_accepted: controls,
+            win32_exit_code: 0,
+            service_specific_exit_code: 0,
+            check_point: 0,
+            wait_hint,
+        };
+        let _ = unsafe { SetServiceStatus(h, &st) };
+    }
+
+    unsafe extern "system" fn scm_ctrl_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                unsafe { report_state(SERVICE_STOP_PENDING, 0, 10_000) };
+                windows_scm_ctx().stop_tok.cancel();
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+            _ => ERROR_CALL_NOT_IMPLEMENTED,
+        }
+    }
+
+    unsafe extern "system" fn scm_service_main(_argc: u32, _argv: *mut *mut u16) {
+        let empty_name: [u16; 1] = [0];
+        let h = unsafe {
+            RegisterServiceCtrlHandlerExW(
+                empty_name.as_ptr(),
+                Some(scm_ctrl_handler),
+                ptr::null_mut(),
+            )
+        };
+        if h == 0 {
+            return;
+        }
+        STATUS_HANDLE.store(h, Ordering::Release);
+        let ctx = windows_scm_ctx();
+        ctx.under_scm.store(true, Ordering::Release);
+        unsafe {
+            report_state(
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                0,
+            );
+        }
+
+        let mgr = global_core();
+        mgr.rt.block_on(async {
+            ctx.stop_tok.cancelled().await;
+            if let Some(hook_cell) = SHUTDOWN_HOOK.get() {
+                let taken = hook_cell.lock().take();
+                if let Some((svc, srv_cancel)) = taken {
+                    let _ = svc.close_running().await;
+                    srv_cancel.cancel();
+                }
+            }
+        });
+
+        ctx.under_scm.store(false, Ordering::Release);
+        unsafe { report_state(SERVICE_STOPPED, 0, 0) };
+    }
+
+    *SHUTDOWN_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock() = Some((admin_bg.clone(), cancel.clone()));
+
+    let empty_name: [u16; 1] = [0];
+    let table = [
+        ServiceTableEntryW {
+            service_name: empty_name.as_ptr(),
+            service_proc: Some(scm_service_main),
+        },
+        ServiceTableEntryW {
+            service_name: ptr::null(),
+            service_proc: None,
+        },
+    ];
+
+    let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if ok != 0 {
+        return true;
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+        if let Some(hook_cell) = SHUTDOWN_HOOK.get() {
+            let _ = hook_cell.lock().take();
+        }
+        return false;
+    }
+    eprintln!("adminbg: StartServiceCtrlDispatcherW failed with Win32 error {err}");
+    false
 }

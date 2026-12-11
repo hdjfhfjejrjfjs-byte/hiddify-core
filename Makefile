@@ -14,7 +14,7 @@ BRANCH=$(shell git branch --show-current)
 VERSION=$(shell git describe --tags 2>/dev/null || echo "unknown version")
 HIDDIFY_VERSION ?= $(patsubst v%,%,$(VERSION))
 ifeq ($(OS),Windows_NT)
-Not available for Windows! use bash in WSL
+$(error Not available for native cmd.exe on Windows; use bash in WSL or MSYS2)
 endif
 
 # Preserved feature tag variables for CI compatibility (`make -s print-<VAR>`).
@@ -79,7 +79,8 @@ RUST_BUILD_ENV = PATH="$$HOME/.cargo/bin:$$PATH" \
 	PSIPHON_CONFIG_ENCRYPTED="$(strip $(PSIPHON_CONFIG_ENCRYPTED))" \
 	DIAGNOSTICS_PUBLIC_KEY="$(strip $(DIAGNOSTICS_PUBLIC_KEY))"
 
-STRIP_UNWIND_BIN = ./rust/target/strip-macho-unwind
+EXE_EXT := $(shell case "$$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) printf '.exe' ;; esac)
+STRIP_UNWIND_BIN = ./rust/target/strip-macho-unwind$(EXE_EXT)
 
 IOS_TARGET ?= ios
 MACOS_TUNNEL_TARGET ?= macos
@@ -197,6 +198,9 @@ windows-amd64: rust-lib-windows-amd64
 		cp -f ./rust/target/x86_64-pc-windows-gnu/release/hiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
 	else \
 		cp -f ./rust/target/x86_64-pc-windows-gnu/release/libhiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
+	fi && \
+	if [ -f ./hiddify-sing-box/replace/sing-tun/crates/sing-tun-device/assets/wintun/amd64/wintun.dll ]; then \
+		cp -f ./hiddify-sing-box/replace/sing-tun/crates/sing-tun-device/assets/wintun/amd64/wintun.dll $(BINDIR)/wintun.dll; \
 	fi && \
 	cp -f ./apple/desktop.h $(BINDIR)/desktop.h && \
 	export PATH="$$HOME/.cargo/bin:$$PATH" && \

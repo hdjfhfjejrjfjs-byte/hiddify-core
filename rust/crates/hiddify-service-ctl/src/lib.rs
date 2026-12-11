@@ -14,14 +14,17 @@ pub use cert::{
     certificate_has_loopback_san, generate_certificate_file, generate_certificate_pair,
     CertificatePair,
 };
-pub use elevate::{execute_cmd, is_admin, tun_allowed};
+pub use elevate::{
+    execute_cmd, format_windows_cmdline_args, is_admin, quote_windows_arg, tun_allowed,
+};
 pub use grpc_client::{
     activate_admin_bg_service, connect_from_file, deactivate_admin_bg_service,
     decode_admin_bg_response, disconnect_admin_bg, encode_start_request, exit_admin_bg_service,
     invoke_admin_bg_unary, is_port_in_use, AdminBgResponse, AdminBgStartRequest,
 };
 pub use host_net::{
-    build_linux_proxy_disable_plan, enumerate_host_interfaces, find_lan_ip, find_lan_ip_from,
+    build_linux_proxy_disable_plan, build_linux_proxy_enable_plan, enable_system_proxy,
+    enable_system_proxy_darwin, enumerate_host_interfaces, find_lan_ip, find_lan_ip_from,
     host_has_ipv4, host_has_ipv4_from, host_interfaces_summary, parse_network_services,
     parse_passwd_entry, parse_proc_environ_dbus, parse_proc_status_uid_ppid,
     parse_routed_vpn_interface, prepare_router_host, prepare_router_host_at, proxy_points_at,

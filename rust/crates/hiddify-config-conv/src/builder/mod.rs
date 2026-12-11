@@ -262,8 +262,16 @@ pub fn build_config(
     }
     let mut adapted = for_router_mode(&hopt_v6, ctx)?;
 
-    let input: Value = serde_json::from_slice(input_json)
+    let mut input: Value = serde_json::from_slice(input_json)
         .map_err(|e| format!("parse input sing-box JSON: {e}"))?;
+
+    if !adapted.keep_tags.is_empty() {
+        let chosen = keep_top::chosen_proxies(&input, &adapted.keep_tags);
+        if !chosen.is_empty() {
+            keep_top::keep_only_proxies(&mut input, &chosen);
+        }
+    }
+    let lazy_candidates = keep_top::lazy_proxy_tags(&input);
 
     let mut out = Map::new();
     let mut inbounds_vec: Vec<Value> = if adapted.enable_full_config {
@@ -323,10 +331,76 @@ pub fn build_config(
         ordered.insert("certificate".to_string(), v);
     }
 
-    let config_json = serde_json::to_string(&Value::Object(ordered))
+    let mut root = Value::Object(ordered);
+    keep_top::apply_keep_top(&mut root, &adapted, &lazy_candidates);
+
+    let config_json = serde_json::to_string(&root)
         .map_err(|e| format!("serialize built sing-box JSON: {e}"))?;
     Ok(BuildResult {
         config_json,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::options::{BuildContext, HiddifyOptions};
+
+    #[test]
+    fn build_config_wires_keep_tags_and_keep_top_end_to_end() {
+        let input = serde_json::json!({
+            "outbounds": [
+                { "type": "vless", "tag": "DE-1 🇩🇪", "server": "1.1.1.1", "server_port": 443, "uuid": "00000000-0000-0000-0000-000000000001" },
+                { "type": "vless", "tag": "DE-2 🇩🇪", "server": "1.1.1.2", "server_port": 443, "uuid": "00000000-0000-0000-0000-000000000002" },
+                { "type": "trojan", "tag": "US-1 🇺🇸", "server": "1.1.1.3", "server_port": 443, "password": "pw" },
+                { "type": "direct", "tag": "direct" }
+            ]
+        });
+        let input_bytes = serde_json::to_vec(&input).unwrap();
+
+        let ctx = BuildContext {
+            host_has_ipv4: true,
+            ..BuildContext::default()
+        };
+        let base_opt = || HiddifyOptions {
+            remote_dns_address: "https://1.1.1.1/dns-query".to_string(),
+            direct_dns_address: "1.1.1.1".to_string(),
+            enable_clash_api: true,
+            ..HiddifyOptions::default()
+        };
+
+        let mut opt_tags = base_opt();
+        opt_tags.keep_tags = vec!["DE-1 🇩🇪".to_string(), "US-1 🇺🇸".to_string()];
+        let res_tags = build_config(&input_bytes, &opt_tags, &ctx).unwrap();
+        let built_tags: Value = serde_json::from_str(&res_tags.config_json).unwrap();
+        let ob_tags: Vec<&str> = built_tags["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("tag").and_then(Value::as_str))
+            .collect();
+        assert!(ob_tags.contains(&"DE-1 🇩🇪"));
+        assert!(ob_tags.contains(&"US-1 🇺🇸"));
+        assert!(!ob_tags.contains(&"DE-2 🇩🇪"));
+
+        let mut opt_top = base_opt();
+        opt_top.keep_top = 1;
+        opt_top.keep_top_countries = vec!["de".to_string()];
+        opt_top.keep_top_pinned = vec!["DE-1 🇩🇪".to_string()];
+        let res_top = build_config(&input_bytes, &opt_top, &ctx).unwrap();
+        let built_top: Value = serde_json::from_str(&res_top.config_json).unwrap();
+        let kt = &built_top["experimental"]["monitoring"]["keep_top"];
+        assert_eq!(kt["count"].as_i64(), Some(1));
+        assert_eq!(kt["countries"], serde_json::json!(["DE"]));
+        assert_eq!(kt["pinned"], serde_json::json!(["DE-1 🇩🇪"]));
+
+        let de1 = built_top["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v.get("tag").and_then(Value::as_str) == Some("DE-1 🇩🇪"))
+            .unwrap();
+        assert_eq!(de1["lazy"].as_bool(), Some(true));
+    }
 }

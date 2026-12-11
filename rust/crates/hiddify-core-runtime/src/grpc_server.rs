@@ -136,6 +136,8 @@ pub fn allow_core_method(path: &str) -> bool {
             | "/hcore.Core/DownloadTest"
             | "/hcore.Core/ClearSpeedTests"
             | "/hcore.Core/ExportDiagnostics"
+            | "/hcore.Core/StartDeepSearch"
+            | "/hcore.Core/CheckServices"
     )
 }
 
@@ -640,12 +642,29 @@ impl Core for CoreGrpcService {
 
     async fn generate_warp_config(
         &self,
-        _request: Request<GenerateWarpConfigRequest>,
+        request: Request<GenerateWarpConfigRequest>,
     ) -> Result<Response<WarpGenerationResponse>, Status> {
+        let req = request.into_inner();
+        let res = tokio::task::spawn_blocking(move || {
+            hiddify_warp::generate_warp_info(&req.license_key, &req.account_id, &req.access_token)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("warp worker join failed: {e}")))?
+        .map_err(Status::internal)?;
+        let (identity, log, cfg) = res;
         Ok(Response::new(WarpGenerationResponse {
-            account: Some(WarpAccount::default()),
-            log: String::new(),
-            config: Some(WarpWireguardConfig::default()),
+            account: Some(WarpAccount {
+                account_id: identity.id,
+                access_token: identity.token,
+            }),
+            log,
+            config: Some(WarpWireguardConfig {
+                private_key: cfg.private_key,
+                local_address_ipv4: cfg.local_address_ipv4,
+                local_address_ipv6: cfg.local_address_ipv6,
+                peer_public_key: cfg.peer_public_key,
+                client_id: cfg.client_id,
+            }),
         }))
     }
 
@@ -670,30 +689,19 @@ impl Core for CoreGrpcService {
         request: Request<SetSystemProxyEnabledRequest>,
     ) -> Result<Response<HResponse>, Status> {
         let req = request.into_inner();
-        if req.is_enabled {
-            if !req.address.is_empty() {
-                *self.mgr.last_system_proxy_addr.write() = req.address;
-            }
-            self.mgr
-                .system_proxy_applied
-                .store(true, std::sync::atomic::Ordering::Release);
-        } else {
-            let addr = if !req.address.is_empty() {
-                req.address
-            } else {
-                self.mgr.last_system_proxy_addr.read().clone()
-            };
-            if !addr.is_empty() {
-                let _ = hiddify_service_ctl::restore_system_proxy(&addr);
-            }
-            self.mgr
-                .system_proxy_applied
-                .store(false, std::sync::atomic::Ordering::Release);
+        match self
+            .mgr
+            .set_system_proxy_rpc(req.is_enabled, &req.address, req.support_socks)
+        {
+            Ok(()) => Ok(Response::new(HResponse {
+                code: ResponseCode::Ok as i32,
+                message: String::new(),
+            })),
+            Err(msg) => Ok(Response::new(HResponse {
+                code: ResponseCode::Failed as i32,
+                message: msg,
+            })),
         }
-        Ok(Response::new(HResponse {
-            code: ResponseCode::Ok as i32,
-            message: String::new(),
-        }))
     }
 
     type LogListenerStream = BoxStream<LogMessage>;
@@ -705,27 +713,18 @@ impl Core for CoreGrpcService {
         let min_level = request.into_inner().level;
         let mgr = Arc::clone(&self.mgr);
         let mut sub = mgr.log_tx.subscribe();
-        let last_seen = mgr
-            .log_streamed_seq
-            .load(std::sync::atomic::Ordering::Acquire);
-        let mut max_replayed = last_seen;
+        let mut max_replayed = 0u64;
         let initial: Vec<LogMessage> = {
             let ring = mgr.log_ring.lock();
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(ring.len());
             for (seq, m) in ring.iter() {
-                if *seq > last_seen {
-                    max_replayed = max_replayed.max(*seq);
-                    if m.level >= min_level {
-                        out.push(m.clone());
-                    }
+                max_replayed = max_replayed.max(*seq);
+                if m.level >= min_level {
+                    out.push(m.clone());
                 }
             }
             out
         };
-        if max_replayed > last_seen {
-            mgr.log_streamed_seq
-                .fetch_max(max_replayed, std::sync::atomic::Ordering::AcqRel);
-        }
 
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
@@ -744,9 +743,11 @@ impl Core for CoreGrpcService {
                     res = sub.recv() => {
                         match res {
                             Ok((seq, msg)) => {
-                                mgr.log_streamed_seq
-                                    .fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
-                                if seq <= max_replayed || msg.level < min_level {
+                                if seq <= max_replayed {
+                                    continue;
+                                }
+                                max_replayed = seq;
+                                if msg.level < min_level {
                                     continue;
                                 }
                                 let urgent = msg.level >= LogLevel::Warning as i32;
@@ -870,10 +871,20 @@ impl Core for CoreGrpcService {
 
     async fn fetch_url(
         &self,
-        _request: Request<FetchUrlRequest>,
+        request: Request<FetchUrlRequest>,
     ) -> Result<Response<FetchUrlResponse>, Status> {
-        Err(Status::unimplemented(
-            "FetchUrl is handled via libhiddify_rust FFI",
+        if self.tunnel_restricted {
+            return Err(Status::permission_denied(
+                "FetchUrl is not allowed on the tunnel control service",
+            ));
+        }
+        let req = request.into_inner();
+        let Some(box_inst) = self.mgr.box_instance() else {
+            return Err(Status::failed_precondition("core is not running"));
+        };
+        let cancel = self.mgr.run_cancel.lock().clone();
+        Ok(Response::new(
+            crate::service_check::fetch_url_over_box(&box_inst, &cancel, &req).await,
         ))
     }
 

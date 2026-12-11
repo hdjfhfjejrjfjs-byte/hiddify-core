@@ -111,6 +111,48 @@ pub fn tun_allowed() -> bool {
     false
 }
 
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub fn format_windows_cmdline_args(args: &[&str]) -> String {
+    args.iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(target_os = "windows")]
 pub fn execute_cmd(executable_path: &str, _background: bool, args: &[&str]) -> Result<String, String> {
     use core::ffi::c_void;
@@ -132,7 +174,10 @@ pub fn execute_cmd(executable_path: &str, _background: bool, args: &[&str]) -> R
     let cwd = env::current_dir().map_err(|e| e.to_string())?;
     let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
     let exe_w: Vec<u16> = executable_path.encode_utf16().chain(core::iter::once(0)).collect();
-    let arg_w: Vec<u16> = args.join(" ").encode_utf16().chain(core::iter::once(0)).collect();
+    let arg_w: Vec<u16> = format_windows_cmdline_args(args)
+        .encode_utf16()
+        .chain(core::iter::once(0))
+        .collect();
     let cwd_w: Vec<u16> = cwd.as_os_str().encode_wide().chain(core::iter::once(0)).collect();
 
     let rc = unsafe {
@@ -166,10 +211,9 @@ pub fn execute_cmd(executable_path: &str, background: bool, args: &[&str]) -> Re
         }
     }
 
-    let candidates: [(&str, &[&str]); 3] = [
+    let candidates: [(&str, &[&str]); 2] = [
         ("pkexec", &[]),
         ("sudo", &["-n"]),
-        ("sudo", &[]),
     ];
 
     let mut last_err = String::from("elevation failed");
@@ -177,6 +221,7 @@ pub fn execute_cmd(executable_path: &str, background: bool, args: &[&str]) -> Re
         let mut cmd = Command::new(prog);
         cmd.args(prefix).arg(&exe).args(args);
         cmd.current_dir(cwd);
+        cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
         if let Ok(owner) = env::var("USER") {
@@ -192,6 +237,11 @@ pub fn execute_cmd(executable_path: &str, background: bool, args: &[&str]) -> Re
         } else {
             match cmd.status() {
                 Ok(st) if st.success() => return Ok("Ok".to_string()),
+                Ok(st) if prog == "pkexec" && matches!(st.code(), Some(126) | Some(127)) => {
+                    return Err(format!(
+                        "permission denied: authentication dismissed or not authorized ({st})"
+                    ));
+                }
                 Ok(st) => last_err = format!("exit status {st}"),
                 Err(e) => last_err = e.to_string(),
             }

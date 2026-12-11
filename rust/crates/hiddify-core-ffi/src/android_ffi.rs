@@ -378,7 +378,20 @@ unsafe fn clear_exception_if_any(env: *mut JNIEnv) -> bool {
 }
 
 struct AttachedEnv {
+    vm: *mut JavaVM,
     env: *mut JNIEnv,
+}
+
+impl Drop for AttachedEnv {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.vm.is_null() {
+                if let Some(detach) = (**self.vm).DetachCurrentThread {
+                    let _ = detach(self.vm);
+                }
+            }
+        }
+    }
 }
 
 unsafe fn with_jni_env<R>(f: impl FnOnce(*mut JNIEnv, &CachedJvm) -> R) -> Option<R> {
@@ -396,7 +409,7 @@ unsafe fn with_jni_env<R>(f: impl FnOnce(*mut JNIEnv, &CachedJvm) -> R) -> Optio
     if attach(jvm.vm, &mut env, ptr::null_mut()) != JNI_OK || env.is_null() {
         return None;
     }
-    let attached = AttachedEnv { env };
+    let attached = AttachedEnv { vm: jvm.vm, env };
     Some(f(attached.env, jvm))
 }
 

@@ -18,10 +18,10 @@ use sing_box_common::adapter::Outbound;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
-use crate::outbounds::resolve_active_outbound;
+use crate::outbounds::{find_chain_hop, resolve_active_outbound};
 use crate::proto::hcore::{
-    ServiceCategory, ServiceCheckAddress, ServiceCheckReport, ServiceCheckResult, ServiceCheckStep,
-    ServiceStatus,
+    FetchUrlError, FetchUrlRequest, FetchUrlResponse, HttpHeader, ServiceCategory,
+    ServiceCheckAddress, ServiceCheckReport, ServiceCheckResult, ServiceCheckStep, ServiceStatus,
 };
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
@@ -677,4 +677,230 @@ pub fn spawn_service_check(
             }
         }
     });
+}
+
+const MAX_FETCH_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+pub async fn fetch_url_over_box(
+    box_inst: &Arc<SingBox>,
+    cancel: &CancelToken,
+    req: &FetchUrlRequest,
+) -> FetchUrlResponse {
+    let om = box_inst.outbound_manager();
+    let target_tag = find_chain_hop(box_inst).unwrap_or_else(|| {
+        let leaf = resolve_active_outbound(box_inst, "select");
+        if leaf.is_empty() {
+            "select".to_string()
+        } else {
+            leaf
+        }
+    });
+    let Some(outbound) = om.outbound(&target_tag).or_else(|| om.default_outbound()) else {
+        return FetchUrlResponse {
+            status_code: 0,
+            headers: Vec::new(),
+            body: Vec::new(),
+            error: FetchUrlError::Other as i32,
+            error_detail: "no active proxy outbound".to_string(),
+        };
+    };
+
+    let total_timeout = if req.timeout_ms > 0 {
+        Duration::from_millis(req.timeout_ms as u64)
+    } else {
+        Duration::from_secs(30)
+    };
+    let ua = if req.user_agent.trim().is_empty() {
+        "Hiddify"
+    } else {
+        req.user_agent.as_str()
+    };
+
+    let outcome = tokio::time::timeout(total_timeout, async {
+        let mut current = url::Url::parse(req.url.trim())
+            .map_err(|_| (FetchUrlError::Other, "invalid url".to_string()))?;
+
+        for _hop in 0..=5 {
+            let is_https = match current.scheme() {
+                "https" => true,
+                "http" => false,
+                _ => {
+                    return Err((FetchUrlError::Other, "unsupported scheme".to_string()));
+                }
+            };
+            let Some(host) = current.host_str().map(str::to_string) else {
+                return Err((FetchUrlError::Other, "missing host".to_string()));
+            };
+            let port = current.port().unwrap_or(if is_https { 443 } else { 80 });
+            let dest = if let Ok(ip) = host.trim_matches(&['[', ']'][..]).parse() {
+                Socksaddr::from_ip(ip, port)
+            } else {
+                Socksaddr {
+                    host: SocksHost::Fqdn(host.clone()),
+                    port,
+                }
+            };
+
+            let stream = outbound
+                .dial_stream(cancel, &dest)
+                .await
+                .map_err(|e| classify_io_err(&e))?;
+
+            let path_q = match current.query() {
+                Some(q) => format!("{}?{q}", current.path()),
+                None => current.path().to_string(),
+            };
+            let mut builder = Request::builder()
+                .method("GET")
+                .uri(if path_q.is_empty() { "/" } else { &path_q })
+                .header("Host", &host)
+                .header("User-Agent", ua)
+                .header("Connection", "close");
+            for hdr in &req.headers {
+                if !hdr.name.is_empty()
+                    && !hdr.name.eq_ignore_ascii_case("host")
+                    && !hdr.name.eq_ignore_ascii_case("connection")
+                {
+                    builder = builder.header(hdr.name.as_str(), hdr.value.as_str());
+                }
+            }
+            let http_req = builder
+                .body(Empty::<Bytes>::new())
+                .map_err(|e| (FetchUrlError::Other, e.to_string()))?;
+
+            let resp = if is_https {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| (FetchUrlError::Tls, e.to_string()))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                let connector = TlsConnector::from(Arc::new(cfg));
+                let sni = ServerName::try_from(host.clone())
+                    .map_err(|e| (FetchUrlError::Certificate, e.to_string()))?;
+                let tls_stream = connector
+                    .connect(sni, stream)
+                    .await
+                    .map_err(|e| classify_tls_err(&e))?;
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+                        .await
+                        .map_err(|e| (FetchUrlError::Other, e.to_string()))?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender
+                    .send_request(http_req)
+                    .await
+                    .map_err(|e| (FetchUrlError::Other, e.to_string()))?
+            } else {
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                        .await
+                        .map_err(|e| (FetchUrlError::Other, e.to_string()))?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                sender
+                    .send_request(http_req)
+                    .await
+                    .map_err(|e| (FetchUrlError::Other, e.to_string()))?
+            };
+
+            let code = resp.status().as_u16();
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                    if let Ok(next_url) = current.join(loc) {
+                        current = next_url;
+                        continue;
+                    }
+                }
+            }
+
+            let mut out_headers = Vec::with_capacity(resp.headers().len());
+            for (k, v) in resp.headers().iter() {
+                if let Ok(val_str) = v.to_str() {
+                    out_headers.push(HttpHeader {
+                        name: k.as_str().to_ascii_lowercase(),
+                        value: val_str.to_string(),
+                    });
+                }
+            }
+
+            let mut body_buf = Vec::new();
+            let mut body_stream = resp.into_body();
+            while let Some(frame_res) = body_stream.frame().await {
+                let frame = frame_res.map_err(|e| (FetchUrlError::Other, e.to_string()))?;
+                if let Ok(data) = frame.into_data() {
+                    if body_buf.len() + data.len() > MAX_FETCH_BODY_BYTES {
+                        return Err((
+                            FetchUrlError::TooLarge,
+                            "response exceeds 16 MiB limit".to_string(),
+                        ));
+                    }
+                    body_buf.extend_from_slice(&data);
+                }
+            }
+
+            return Ok((code as i32, out_headers, body_buf));
+        }
+
+        Err((FetchUrlError::Other, "too many redirects".to_string()))
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok((status_code, headers, body))) => FetchUrlResponse {
+            status_code,
+            headers,
+            body,
+            error: FetchUrlError::None as i32,
+            error_detail: String::new(),
+        },
+        Ok(Err((kind, detail))) => FetchUrlResponse {
+            status_code: 0,
+            headers: Vec::new(),
+            body: Vec::new(),
+            error: kind as i32,
+            error_detail: detail,
+        },
+        Err(_) => FetchUrlResponse {
+            status_code: 0,
+            headers: Vec::new(),
+            body: Vec::new(),
+            error: FetchUrlError::Timeout as i32,
+            error_detail: "request timed out".to_string(),
+        },
+    }
+}
+
+fn classify_io_err(e: &std::io::Error) -> (FetchUrlError, String) {
+    use std::io::ErrorKind;
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let kind = match e.kind() {
+        ErrorKind::TimedOut => FetchUrlError::Timeout,
+        ErrorKind::ConnectionRefused => FetchUrlError::Refused,
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => FetchUrlError::Reset,
+        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => FetchUrlError::Unreachable,
+        _ if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") => {
+            FetchUrlError::Dns
+        }
+        _ => FetchUrlError::Other,
+    };
+    (kind, msg)
+}
+
+fn classify_tls_err(e: &std::io::Error) -> (FetchUrlError, String) {
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let kind = if lower.contains("certificate") || lower.contains("unknownissuer") {
+        FetchUrlError::Certificate
+    } else {
+        FetchUrlError::Tls
+    };
+    (kind, msg)
 }

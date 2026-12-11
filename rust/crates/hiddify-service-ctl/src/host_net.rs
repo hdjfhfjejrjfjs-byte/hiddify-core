@@ -253,6 +253,68 @@ pub fn proxy_points_at(info: &str, host: &str, port: &str) -> bool {
     enabled == "Yes" && server == host && parsed_port == port
 }
 
+/// Turns on macOS network service proxies (`webproxy`, `securewebproxy`, and
+/// `socksfirewallproxy` when `support_socks` is true) pointing at `address`.
+pub fn enable_system_proxy_darwin(address: &str, support_socks: bool) -> Result<(), String> {
+    let (host, port) = split_host_port(address)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+
+        let list_out = Command::new("networksetup")
+            .arg("-listallnetworkservices")
+            .output()
+            .map_err(|e| format!("networksetup -listallnetworkservices: {e}"))?;
+        if !list_out.status.success() {
+            return Err(format!(
+                "networksetup -listallnetworkservices failed with {}",
+                list_out.status
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&list_out.stdout);
+        let kinds: &[&str] = if support_socks {
+            &["webproxy", "securewebproxy", "socksfirewallproxy"]
+        } else {
+            &["webproxy", "securewebproxy"]
+        };
+        for service in parse_network_services(&stdout) {
+            for &kind in kinds {
+                let set_arg = format!("-set{kind}");
+                let status = Command::new("networksetup")
+                    .args([set_arg.as_str(), service, &host, &port])
+                    .status()
+                    .map_err(|e| format!("networksetup {set_arg} {service}: {e}"))?;
+                if !status.success() {
+                    return Err(format!(
+                        "networksetup {set_arg} {service} failed with {status}"
+                    ));
+                }
+                let state_arg = format!("-set{kind}state");
+                let status = Command::new("networksetup")
+                    .args([state_arg.as_str(), service, "on"])
+                    .status()
+                    .map_err(|e| format!("networksetup {state_arg} {service} on: {e}"))?;
+                if !status.success() {
+                    return Err(format!(
+                        "networksetup {state_arg} {service} on failed with {status}"
+                    ));
+                }
+            }
+            if !support_socks {
+                let _ = Command::new("networksetup")
+                    .args(["-setsocksfirewallproxystate", service, "off"])
+                    .status();
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (host, port, support_socks);
+        Ok(())
+    }
+}
+
 /// Turns off every macOS network service proxy (`webproxy`, `securewebproxy`,
 /// `socksfirewallproxy`) that still points at `address`. No-op on non-macOS.
 pub fn restore_system_proxy_darwin(address: &str) -> Result<(), String> {
@@ -387,6 +449,141 @@ pub fn parse_passwd_entry(passwd: &str, by_name: Option<&str>, by_uid: Option<&s
         }
     }
     None
+}
+
+/// Builds the ordered command list for enabling GNOME/KDE system proxies on Linux.
+pub fn build_linux_proxy_enable_plan(
+    host: &str,
+    port: u16,
+    support_socks: bool,
+    has_gsettings: bool,
+    kwriteconfig_cmd: Option<&str>,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut cmds = Vec::new();
+    let port_str = port.to_string();
+    let host_port = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    if has_gsettings {
+        cmds.push((
+            "gsettings".to_string(),
+            vec![
+                "set".to_string(),
+                "org.gnome.system.proxy.http".to_string(),
+                "enabled".to_string(),
+                "true".to_string(),
+            ],
+        ));
+        let gnome_types: &[&str] = if support_socks {
+            &["ftp", "http", "https", "socks"]
+        } else {
+            &["http", "https"]
+        };
+        for &ptype in gnome_types {
+            cmds.push((
+                "gsettings".to_string(),
+                vec![
+                    "set".to_string(),
+                    format!("org.gnome.system.proxy.{ptype}"),
+                    "host".to_string(),
+                    host.to_string(),
+                ],
+            ));
+            cmds.push((
+                "gsettings".to_string(),
+                vec![
+                    "set".to_string(),
+                    format!("org.gnome.system.proxy.{ptype}"),
+                    "port".to_string(),
+                    port_str.clone(),
+                ],
+            ));
+        }
+        cmds.push((
+            "gsettings".to_string(),
+            vec![
+                "set".to_string(),
+                "org.gnome.system.proxy".to_string(),
+                "use-same-proxy".to_string(),
+                if support_socks { "true" } else { "false" }.to_string(),
+            ],
+        ));
+        cmds.push((
+            "gsettings".to_string(),
+            vec![
+                "set".to_string(),
+                "org.gnome.system.proxy".to_string(),
+                "mode".to_string(),
+                "manual".to_string(),
+            ],
+        ));
+    }
+    if let Some(kcmd) = kwriteconfig_cmd {
+        cmds.push((
+            kcmd.to_string(),
+            vec![
+                "--file".to_string(),
+                "kioslaverc".to_string(),
+                "--group".to_string(),
+                "Proxy Settings".to_string(),
+                "--key".to_string(),
+                "ProxyType".to_string(),
+                "1".to_string(),
+            ],
+        ));
+        let kde_types: &[&str] = if support_socks {
+            &["ftp", "http", "https", "socks"]
+        } else {
+            &["http", "https"]
+        };
+        for &ptype in kde_types {
+            let url = if ptype == "socks" {
+                format!("socks://{host_port}")
+            } else {
+                format!("http://{host_port}")
+            };
+            cmds.push((
+                kcmd.to_string(),
+                vec![
+                    "--file".to_string(),
+                    "kioslaverc".to_string(),
+                    "--group".to_string(),
+                    "Proxy Settings".to_string(),
+                    "--key".to_string(),
+                    format!("{ptype}Proxy"),
+                    url,
+                ],
+            ));
+        }
+        cmds.push((
+            kcmd.to_string(),
+            vec![
+                "--file".to_string(),
+                "kioslaverc".to_string(),
+                "--group".to_string(),
+                "Proxy Settings".to_string(),
+                "--key".to_string(),
+                "Authmode".to_string(),
+                "0".to_string(),
+            ],
+        ));
+        cmds.push((
+            "dbus-send".to_string(),
+            vec![
+                "--type=signal".to_string(),
+                "/KIO/Scheduler".to_string(),
+                "org.kde.KIO.Scheduler.reparseSlaveConfiguration".to_string(),
+                "string:''".to_string(),
+            ],
+        ));
+    }
+    if cmds.is_empty() {
+        return Err("unsupported desktop environment".to_string());
+    }
+    Ok(cmds)
 }
 
 /// Builds the ordered command list for disabling GNOME/KDE system proxies on Linux,
@@ -529,32 +726,137 @@ fn restore_system_proxy_windows() -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn enable_system_proxy_windows(host: &str, port: u16) -> Result<(), String> {
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::ptr::null_mut;
+
+    type HModule = *mut c_void;
+    type FarProc = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const INTERNET_OPTION_PER_CONNECTION_OPTION: Dword = 75;
+    const INTERNET_OPTION_SETTINGS_CHANGED: Dword = 39;
+    const INTERNET_OPTION_REFRESH: Dword = 37;
+    const INTERNET_OPTION_PROXY_SETTINGS_CHANGED: Dword = 95;
+    const INTERNET_PER_CONN_FLAGS: Dword = 1;
+    const INTERNET_PER_CONN_PROXY_SERVER: Dword = 2;
+    const PROXY_TYPE_DIRECT: u32 = 1;
+    const PROXY_TYPE_PROXY: u32 = 2;
+
+    #[repr(C)]
+    struct InternetPerConnOption {
+        dw_option: u32,
+        value: u64,
+    }
+
+    #[repr(C)]
+    struct InternetPerConnOptionList {
+        dw_size: u32,
+        psz_connection: *mut u16,
+        dw_option_count: u32,
+        dw_option_error: u32,
+        p_options: *mut InternetPerConnOption,
+    }
+
+    type InternetSetOptionWFn =
+        unsafe extern "system" fn(*mut c_void, Dword, *mut c_void, Dword) -> Bool;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> HModule;
+        fn GetProcAddress(module: HModule, proc_name: *const u8) -> FarProc;
+        fn GetLastError() -> Dword;
+    }
+
+    let host_port = if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    };
+    let proxy_w: Vec<u16> = host_port.encode_utf16().chain(core::iter::once(0)).collect();
+
+    unsafe {
+        let wininet = LoadLibraryA(b"wininet.dll\0".as_ptr());
+        if wininet.is_null() {
+            return Err(format!("LoadLibraryA(wininet.dll) failed: {}", GetLastError()));
+        }
+        let sym = GetProcAddress(wininet, b"InternetSetOptionW\0".as_ptr());
+        if sym.is_null() {
+            return Err(format!(
+                "GetProcAddress(InternetSetOptionW) failed: {}",
+                GetLastError()
+            ));
+        }
+        let set_opt: InternetSetOptionWFn = core::mem::transmute(sym);
+
+        let mut flags_opt = InternetPerConnOption {
+            dw_option: INTERNET_PER_CONN_FLAGS,
+            value: 0,
+        };
+        let mut proxy_opt = InternetPerConnOption {
+            dw_option: INTERNET_PER_CONN_PROXY_SERVER,
+            value: 0,
+        };
+        *(&mut flags_opt.value as *mut u64 as *mut u32) = PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT;
+        *(&mut proxy_opt.value as *mut u64 as *mut usize) = proxy_w.as_ptr() as usize;
+
+        let mut opts = [flags_opt, proxy_opt];
+        let mut list = InternetPerConnOptionList {
+            dw_size: size_of::<InternetPerConnOptionList>() as u32,
+            psz_connection: null_mut(),
+            dw_option_count: opts.len() as u32,
+            dw_option_error: 0,
+            p_options: opts.as_mut_ptr(),
+        };
+
+        if set_opt(
+            null_mut(),
+            INTERNET_OPTION_PER_CONNECTION_OPTION,
+            &mut list as *mut InternetPerConnOptionList as *mut c_void,
+            list.dw_size,
+        ) != 1
+        {
+            return Err(format!(
+                "InternetSetOption(PerConnectionOption): {}",
+                GetLastError()
+            ));
+        }
+        if set_opt(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0) != 1 {
+            return Err(format!(
+                "InternetSetOption(SettingsChanged): {}",
+                GetLastError()
+            ));
+        }
+        if set_opt(
+            null_mut(),
+            INTERNET_OPTION_PROXY_SETTINGS_CHANGED,
+            null_mut(),
+            0,
+        ) != 1
+        {
+            return Err(format!(
+                "InternetSetOption(ProxySettingsChanged): {}",
+                GetLastError()
+            ));
+        }
+        if set_opt(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0) != 1 {
+            return Err(format!("InternetSetOption(Refresh): {}", GetLastError()));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn restore_system_proxy_linux() -> Result<(), String> {
+fn run_linux_proxy_plan(plan: Vec<(String, Vec<String>)>) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
     use std::process::Command;
 
     extern "C" {
         fn getuid() -> u32;
         fn getppid() -> i32;
-    }
-
-    fn look_path(bin: &str) -> bool {
-        let Some(paths) = std::env::var_os("PATH") else {
-            return false;
-        };
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(bin);
-            if let Ok(meta) = fs::metadata(&candidate) {
-                if meta.is_file() {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
     }
 
     fn invoking_user() -> Option<(String, String)> {
@@ -629,12 +931,6 @@ fn restore_system_proxy_linux() -> Result<(), String> {
         }
     }
 
-    let has_gsettings = look_path("gsettings");
-    let kwriteconfig_cmd = ["kwriteconfig5", "kwriteconfig6"]
-        .into_iter()
-        .find(|cmd| look_path(cmd));
-    let plan = build_linux_proxy_disable_plan(has_gsettings, kwriteconfig_cmd)?;
-
     let is_root = unsafe { getuid() == 0 };
     let desktop_user = if is_root { invoking_user() } else { None };
 
@@ -665,6 +961,77 @@ fn restore_system_proxy_linux() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn look_path_exec(bin: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(bin);
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn enable_system_proxy_linux(host: &str, port: u16, support_socks: bool) -> Result<(), String> {
+    let has_gsettings = look_path_exec("gsettings");
+    let kwriteconfig_cmd = ["kwriteconfig5", "kwriteconfig6"]
+        .into_iter()
+        .find(|cmd| look_path_exec(cmd));
+    let plan =
+        build_linux_proxy_enable_plan(host, port, support_socks, has_gsettings, kwriteconfig_cmd)?;
+    run_linux_proxy_plan(plan)
+}
+
+#[cfg(target_os = "linux")]
+fn restore_system_proxy_linux() -> Result<(), String> {
+    let has_gsettings = look_path_exec("gsettings");
+    let kwriteconfig_cmd = ["kwriteconfig5", "kwriteconfig6"]
+        .into_iter()
+        .find(|cmd| look_path_exec(cmd));
+    let plan = build_linux_proxy_disable_plan(has_gsettings, kwriteconfig_cmd)?;
+    run_linux_proxy_plan(plan)
+}
+
+/// Cross-platform system-proxy activation:
+/// - macOS: configures `networksetup` (`webproxy`, `securewebproxy`, and `socksfirewallproxy` if `support_socks`)
+/// - Windows: configures WinINet per-connection proxy flags and server URL
+/// - Linux (desktop): configures GNOME (`gsettings`) and/or KDE (`kwriteconfig5`/`6`) proxies
+/// - Mobile/other: returns unsupported error
+pub fn enable_system_proxy(address: &str, support_socks: bool) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        let (host, port) = validate_proxy_address(address)?;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (host, port);
+            enable_system_proxy_darwin(address, support_socks)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = support_socks;
+            enable_system_proxy_windows(&host, port)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            enable_system_proxy_linux(&host, port, support_socks)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (address, support_socks);
+        Err(format!("system proxy not supported on {}", std::env::consts::OS))
+    }
 }
 
 /// Cross-platform leftover system-proxy restoration:

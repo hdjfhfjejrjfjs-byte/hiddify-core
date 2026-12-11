@@ -114,6 +114,7 @@ fn decrypt_json_value(val: &mut Value, key: &[u8; 32]) -> Result<(), String> {
 fn extract_fields_header(bytes: &[u8]) -> Option<String> {
     let val: Value = serde_json::from_slice(bytes).ok()?;
     val.get(HEADER_FIELD_KEY)
+        .or_else(|| val.get("_enc"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -229,6 +230,7 @@ pub fn open_protected_config(
         decrypt_json_value(&mut val, &key).map_err(|e| (e, false))?;
         if let Some(obj) = val.as_object_mut() {
             obj.remove(HEADER_FIELD_KEY);
+            obj.remove("_enc");
         }
         let plain = serde_json::to_vec(&val).map_err(|e| (e.to_string(), false))?;
         Ok((plain, Protection::Fields, has_pw))
