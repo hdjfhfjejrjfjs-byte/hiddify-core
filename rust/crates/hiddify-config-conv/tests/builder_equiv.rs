@@ -409,3 +409,29 @@ fn certificate_store_and_linux_default_mark_are_emitted() {
     let doc_sys: Value = serde_json::from_str(&built_sys.config_json).unwrap();
     assert!(doc_sys.get("certificate").is_none());
 }
+
+#[test]
+fn dns_cache_uses_optimistic_refresh_and_platform_capacity() {
+    let mut opt = HiddifyOptions::default_hiddify_options();
+
+    let built_desktop = build_config(&one_proxy_json(), &opt, &base_ctx()).unwrap();
+    let doc_desktop: Value = serde_json::from_str(&built_desktop.config_json).unwrap();
+    assert_eq!(doc_desktop["dns"]["cache_capacity"], 4096);
+    assert_eq!(doc_desktop["dns"]["optimistic"]["enabled"], true);
+    assert_eq!(doc_desktop["dns"]["optimistic"]["timeout"], "72h");
+    assert!(doc_desktop["dns"].get("disable_expire").is_none());
+    assert!(doc_desktop["experimental"]["cache_file"].get("store_dns").is_none());
+
+    opt.persist_dns_cache = true;
+    let built_persisted = build_config(&one_proxy_json(), &opt, &base_ctx()).unwrap();
+    let doc_persisted: Value = serde_json::from_str(&built_persisted.config_json).unwrap();
+    assert_eq!(doc_persisted["experimental"]["cache_file"]["store_dns"], true);
+
+    let mut ios_ctx = base_ctx();
+    ios_ctx.os = "ios".to_string();
+    let built_ios = build_config(&one_proxy_json(), &opt, &ios_ctx).unwrap();
+    let doc_ios: Value = serde_json::from_str(&built_ios.config_json).unwrap();
+    assert_eq!(doc_ios["dns"]["cache_capacity"], 1024);
+    assert_eq!(doc_ios["dns"]["optimistic"]["enabled"], true);
+    assert_eq!(doc_ios["experimental"]["cache_file"]["store_dns"], true);
+}

@@ -144,6 +144,7 @@ fn set_experimental(
         cache_file.insert("enabled".to_string(), Value::Bool(true));
         cache_file.insert("path".to_string(), Value::String("data/clash.db".to_string()));
         insert_bool_true(&mut cache_file, "store_fakeip", hopt.enable_fake_dns);
+        insert_bool_true(&mut cache_file, "store_dns", hopt.persist_dns_cache);
 
         let mut monitoring = Map::new();
         let eff_interval = if hopt.default_proxy == options::DEFAULT_PROXY_GAMING

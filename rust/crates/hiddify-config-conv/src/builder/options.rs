@@ -349,6 +349,8 @@ pub struct HiddifyOptions {
     pub direct_dns_domain_strategy: DomainStrategy,
     #[serde(default, rename = "independent-dns-cache")]
     pub independent_dns_cache: bool,
+    #[serde(default, rename = "persist-dns-cache")]
+    pub persist_dns_cache: bool,
     #[serde(default, rename = "enable-fake-dns")]
     pub enable_fake_dns: bool,
 
@@ -439,6 +441,7 @@ impl HiddifyOptions {
             direct_dns_address: "1.1.1.1".to_string(),
             direct_dns_domain_strategy: DomainStrategy::AsIs,
             independent_dns_cache: false,
+            persist_dns_cache: false,
             enable_fake_dns: false,
             enable_tun: false,
             set_system_proxy: false,

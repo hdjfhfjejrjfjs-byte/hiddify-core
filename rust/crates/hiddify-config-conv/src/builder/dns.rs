@@ -517,7 +517,14 @@ pub fn build_dns(
         "final".to_string(),
         Value::String(DNS_MULTI_REMOTE_TAG.to_string()),
     );
-    dns.insert("disable_expire".to_string(), Value::Bool(true));
+    dns.insert(
+        "cache_capacity".to_string(),
+        Value::from(if ctx.is_ios() { 1024u32 } else { 4096u32 }),
+    );
+    dns.insert(
+        "optimistic".to_string(),
+        json!({ "enabled": true, "timeout": "72h" }),
+    );
     dns.insert("reverse_mapping".to_string(), Value::Bool(true));
     insert_bool_true(
         &mut dns,
