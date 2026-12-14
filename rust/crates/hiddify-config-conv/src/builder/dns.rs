@@ -70,7 +70,22 @@ pub fn get_hostname_if_not_ip(inp: &str) -> Option<String> {
     }
 }
 
-/// Mirrors `dnsGroupAddresses` in `v2/config/dns.go`.
+fn supports_ip_doh(host: &str) -> bool {
+    matches!(
+        host,
+        "1.1.1.1"
+            | "1.0.0.1"
+            | "8.8.8.8"
+            | "8.8.4.4"
+            | "9.9.9.9"
+            | "149.112.112.112"
+            | "223.5.5.5"
+            | "223.6.6.6"
+    )
+}
+
+/// Mirrors `dnsGroupAddresses` in `v2/config/dns.go`, augmented with RFC 8484 DoH (port 443)
+/// fallbacks for well-known IP resolvers so proxies that drop outbound port 53/853 still resolve DNS.
 pub fn dns_group_addresses(selected: &str) -> Vec<String> {
     let selected_norm = if selected != "local" && selected != "fakeip" {
         get_dns_address(selected)
@@ -99,10 +114,14 @@ pub fn dns_group_addresses(selected: &str) -> Vec<String> {
 
     let mut candidates = vec![selected_norm];
     if !host.is_empty() {
+        if supports_ip_doh(&host) {
+            candidates.push(format!("https://{host}/dns-query"));
+        }
         candidates.push(format!("udp://{host}"));
         candidates.push(format!("tcp://{host}"));
         candidates.push(format!("tls://{host}"));
     }
+    candidates.push(format!("https://{fallback}/dns-query"));
     candidates.push(format!("udp://{fallback}"));
     candidates.push(format!("tcp://{fallback}"));
     candidates.push(format!("tls://{fallback}"));
@@ -348,7 +367,7 @@ fn get_dns_group_options<'a>(
         "type": "group",
         "tag": tag,
         "servers": members,
-        "mode": "sequential",
+        "mode": "fastest",
         "ignore_ranges": DNS_GROUP_IGNORE_RANGES
     });
     Ok((group, servers))
@@ -579,8 +598,10 @@ mod tests {
             dns_group_addresses("udp://1.1.1.1"),
             vec![
                 "udp://1.1.1.1",
+                "https://1.1.1.1/dns-query",
                 "tcp://1.1.1.1",
                 "tls://1.1.1.1",
+                "https://8.8.8.8/dns-query",
                 "udp://8.8.8.8",
                 "tcp://8.8.8.8",
                 "tls://8.8.8.8",
@@ -590,8 +611,10 @@ mod tests {
             dns_group_addresses("8.8.8.8"),
             vec![
                 "udp://8.8.8.8",
+                "https://8.8.8.8/dns-query",
                 "tcp://8.8.8.8",
                 "tls://8.8.8.8",
+                "https://1.1.1.1/dns-query",
                 "udp://1.1.1.1",
                 "tcp://1.1.1.1",
                 "tls://1.1.1.1",
@@ -599,7 +622,13 @@ mod tests {
         );
         assert_eq!(
             dns_group_addresses("local"),
-            vec!["local", "udp://8.8.8.8", "tcp://8.8.8.8", "tls://8.8.8.8"]
+            vec![
+                "local",
+                "https://8.8.8.8/dns-query",
+                "udp://8.8.8.8",
+                "tcp://8.8.8.8",
+                "tls://8.8.8.8",
+            ]
         );
         assert_eq!(
             dns_group_addresses("udp://[2606:4700:4700::1111]"),
@@ -607,6 +636,7 @@ mod tests {
                 "udp://[2606:4700:4700::1111]",
                 "tcp://[2606:4700:4700::1111]",
                 "tls://[2606:4700:4700::1111]",
+                "https://8.8.8.8/dns-query",
                 "udp://8.8.8.8",
                 "tcp://8.8.8.8",
                 "tls://8.8.8.8",
@@ -619,7 +649,9 @@ mod tests {
         assert_eq!(
             tcp_first_order(&dns_group_addresses("udp://1.1.1.1")),
             vec![
+                "https://1.1.1.1/dns-query",
                 "tcp://1.1.1.1",
+                "https://8.8.8.8/dns-query",
                 "tcp://8.8.8.8",
                 "udp://1.1.1.1",
                 "udp://8.8.8.8",
@@ -632,6 +664,7 @@ mod tests {
             vec![
                 "https://dns.google/dns-query",
                 "tcp://dns.google",
+                "https://8.8.8.8/dns-query",
                 "tcp://8.8.8.8",
                 "udp://dns.google",
                 "udp://8.8.8.8",

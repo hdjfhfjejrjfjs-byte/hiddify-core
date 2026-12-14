@@ -71,7 +71,7 @@ fn test_builder_dns_groups_and_ipv6_only_host() {
         .iter()
         .find(|s| s["tag"] == DNS_MULTI_REMOTE_TAG)
         .unwrap();
-    assert_eq!(remote_group["mode"], "sequential");
+    assert_eq!(remote_group["mode"], "fastest");
     let direct_group = servers
         .iter()
         .find(|s| s["tag"] == DNS_MULTI_DIRECT_TAG)
