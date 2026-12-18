@@ -12,7 +12,7 @@ JOBS="${JOBS:-$(sysctl -n hw.logicalcpu 2>/dev/null || getconf _NPROCESSORS_ONLN
 export PATH="${HOME}/.cargo/bin:${PATH}"
 
 NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
-if [[ -z "${NDK_DIR}" ]]; then
+if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
     for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME}/Library/Android/sdk" "${HOME}/Android/Sdk"; do
         if [[ -n "${sdk_root}" && -d "${sdk_root}/ndk" ]]; then
             NDK_DIR="$(find "${sdk_root}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
@@ -29,6 +29,8 @@ fi
 HOST_TAG="$(ls "${NDK_DIR}/toolchains/llvm/prebuilt" | head -n 1)"
 TOOLCHAIN_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/${HOST_TAG}/bin"
 API_LEVEL="${ANDROID_API_LEVEL:-24}"
+export ANDROID_NDK_HOME="${NDK_DIR}"
+export ANDROID_NDK_ROOT="${NDK_DIR}"
 
 export CC_aarch64_linux_android="${TOOLCHAIN_BIN}/aarch64-linux-android${API_LEVEL}-clang"
 export CXX_aarch64_linux_android="${TOOLCHAIN_BIN}/aarch64-linux-android${API_LEVEL}-clang++"
@@ -81,21 +83,38 @@ javac --release 11 -Xlint:all -Werror -d "${CLASSES_DIR}" "${JAVA_FILES[@]}"
 jar cf "${AAR_DIR}/classes.jar" -C "${CLASSES_DIR}" .
 cp "${SCRIPT_DIR}/AndroidManifest.xml" "${AAR_DIR}/AndroidManifest.xml"
 : > "${AAR_DIR}/R.txt"
+AAR_ENTRIES=(AndroidManifest.xml classes.jar R.txt jni)
+if [[ -f "${SCRIPT_DIR}/proguard.txt" ]]; then
+    cp "${SCRIPT_DIR}/proguard.txt" "${AAR_DIR}/proguard.txt"
+    AAR_ENTRIES+=(proguard.txt)
+fi
+
+SYSROOT_LIB_DIR="${NDK_DIR}/toolchains/llvm/prebuilt/${HOST_TAG}/sysroot/usr/lib"
+READELF_BIN="${TOOLCHAIN_BIN}/llvm-readelf"
 
 for t in ${ANDROID_TARGETS}; do
     case "${t}" in
-        aarch64-linux-android)   abi="arm64-v8a" ;;
-        armv7-linux-androideabi) abi="armeabi-v7a" ;;
-        x86_64-linux-android)    abi="x86_64" ;;
-        i686-linux-android)      abi="x86" ;;
+        aarch64-linux-android)   abi="arm64-v8a";   sysroot_triple="aarch64-linux-android" ;;
+        armv7-linux-androideabi) abi="armeabi-v7a"; sysroot_triple="arm-linux-androideabi" ;;
+        x86_64-linux-android)    abi="x86_64";      sysroot_triple="x86_64-linux-android" ;;
+        i686-linux-android)      abi="x86";         sysroot_triple="i686-linux-android" ;;
         *) continue ;;
     esac
-    so_src="${CORE_ROOT}/rust/target/${t}/release/libhiddify_core_rs.so"
+    so_src="${CARGO_TARGET_DIR:-${CORE_ROOT}/rust/target}/${t}/release/libhiddify_core_rs.so"
     mkdir -p "${AAR_DIR}/jni/${abi}"
     cp "${so_src}" "${AAR_DIR}/jni/${abi}/libhiddify_core_rs.so"
+    if [[ -x "${READELF_BIN}" ]] && "${READELF_BIN}" -d "${so_src}" 2>/dev/null | grep -q 'NEEDED.*\[libc++_shared\.so\]'; then
+        cxx_src="${SYSROOT_LIB_DIR}/${sysroot_triple}/libc++_shared.so"
+        if [[ ! -f "${cxx_src}" ]]; then
+            echo "[ERR] Missing required runtime library: ${cxx_src}" >&2
+            exit 1
+        fi
+        cp "${cxx_src}" "${AAR_DIR}/jni/${abi}/libc++_shared.so"
+    fi
 done
 
 mkdir -p "$(dirname "${OUT_AAR}")"
+OUT_AAR="$(cd "$(dirname "${OUT_AAR}")" && pwd)/$(basename "${OUT_AAR}")"
 rm -f "${OUT_AAR}"
-(cd "${AAR_DIR}" && zip -qr "${OUT_AAR}" AndroidManifest.xml classes.jar R.txt jni)
+(cd "${AAR_DIR}" && zip -qr "${OUT_AAR}" "${AAR_ENTRIES[@]}")
 echo "==> Packaged pure-Rust Android AAR: ${OUT_AAR}"

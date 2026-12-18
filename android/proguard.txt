@@ -1,0 +1,5 @@
+# libhiddify_core_rs.so (JNI_OnLoad in android_ffi.rs) resolves NativeBridge via FindClass,
+# binds its static cb* callbacks via GetStaticMethodID, and exports native* JNI entry points.
+-keep class com.hiddify.core.mobile.NativeBridge {
+    *;
+}

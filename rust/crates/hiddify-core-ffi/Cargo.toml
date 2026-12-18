@@ -28,3 +28,6 @@ parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sing-box-option = { path = "../../../hiddify-sing-box/crates/sing-box-option" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+libsqlite3-sys = { version = "0.38", default-features = false, features = ["bundled"] }
