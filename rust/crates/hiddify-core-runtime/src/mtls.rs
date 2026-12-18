@@ -7,11 +7,14 @@ use hiddify_service_ctl::cert::{
     CertificatePair, certificate_has_loopback_san, generate_certificate_pair,
 };
 use parking_lot::{Mutex, RwLock};
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring::default_provider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig,
+    SignatureScheme,
+};
 
 use crate::settings::{SettingValue, SettingsError, get_setting, put_settings};
 
@@ -191,6 +194,111 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
             Err(TlsError::General(
                 "untrusted mTLS client certificate".to_string(),
             ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+pub(crate) fn build_pinned_mtls_client_config(
+    server_cert_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+) -> Result<Arc<ClientConfig>, String> {
+    let srv_certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut Cursor::new(server_cert_pem))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse server certificate PEM: {e}"))?;
+    let expected_ders: Vec<Vec<u8>> = srv_certs.into_iter().map(|c| c.as_ref().to_vec()).collect();
+    if expected_ders.is_empty() {
+        return Err("no server certificate found in PEM".to_string());
+    }
+    let cli_certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut Cursor::new(client_cert_pem))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse client certificate PEM: {e}"))?;
+    if cli_certs.is_empty() {
+        return Err("no client certificate found in PEM".to_string());
+    }
+    let cli_key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut Cursor::new(client_key_pem))
+            .map_err(|e| format!("parse client private key PEM: {e}"))?
+            .ok_or_else(|| "no client private key found in PEM".to_string())?;
+
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls protocol versions: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedServerCertVerifier { expected_ders }))
+        .with_client_auth_cert(cli_certs, cli_key)
+        .map_err(|e| format!("configure client TLS auth: {e}"))?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+#[derive(Debug)]
+struct PinnedServerCertVerifier {
+    expected_ders: Vec<Vec<u8>>,
+}
+
+impl ServerCertVerifier for PinnedServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let raw = end_entity.as_ref();
+        let mut matched = false;
+        for candidate in &self.expected_ders {
+            if candidate.len() == raw.len() {
+                let mut diff = 0u8;
+                for (&a, &b) in candidate.iter().zip(raw.iter()) {
+                    diff |= a ^ b;
+                }
+                if diff == 0 {
+                    matched = true;
+                }
+            }
+        }
+        if matched {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::General("server certificate pin mismatch".into()))
         }
     }
 

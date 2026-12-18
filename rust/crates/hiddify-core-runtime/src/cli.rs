@@ -1,8 +1,9 @@
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -10,17 +11,28 @@ use hiddify_config_conv::builder::options::{BuildContext, HiddifyOptions};
 use hiddify_config_conv::builder::{build_config, default_clash_api_secret};
 use hiddify_config_conv::xray::share_links_to_xray_json;
 use hiddify_service_ctl::{host_has_ipv4, is_admin, process_alive, raise_priority, try_dispatch_cli};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use serde::Deserialize;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tonic::transport::{Endpoint, Uri};
+use tower::service_fn;
 
-use crate::proto::hcore::{SetupMode, SetupRequest, StartRequest};
+use crate::mtls::build_pinned_mtls_client_config;
+use crate::proto::hcore::core_client::CoreClient;
+use crate::proto::hcore::{AppControlRequest, SetupMode, SetupRequest, StartRequest};
 use crate::state::{
     build_id, core_commit, core_version, global_core, parse_and_validate_profile,
 };
 use crate::tunnel::{cleanup_service_leftovers, run_admin_bg_daemon, run_foreground_service};
 
 pub const CORE_READY_PREFIX: &str = "HIDDIFY_CORE_READY ";
+pub const CORE_LISTEN_PREFIX: &str = "HIDDIFY_CORE_LISTEN ";
 pub const CORE_ERROR_PREFIX: &str = "HIDDIFY_CORE_ERROR ";
 pub const CORE_SERVICE_READY_LINE: &str = "HIDDIFY_SERVICE_READY";
 pub const CORE_SECRET_ENV: &str = "HIDDIFY_CORE_SECRET";
+pub const APP_CONTROL_FILE: &str = "app-control.json";
 
 /// Executes CLI subcommands passed via `HiddifyCli` or `parseCli(argc, argv)`.
 /// Note: `args` here does NOT include `argv[0]` (matching Go's `cmd.ParseCli(args[1:])`),
@@ -72,6 +84,7 @@ pub fn parse_cli(raw_args: &[String]) -> Result<(), String> {
             let code = run_core_service_cmd(&args[1..]);
             std::process::exit(code);
         }
+        "app" => run_app_cmd(&args[1..]),
         "admin_bgservice" | "tunnel" | "--tunnel" => run_admin_bg_cmd(&args),
         "version" => run_version_cmd(&args[1..]),
         "parse" => run_parse_cmd(&args[1..]),
@@ -80,7 +93,7 @@ pub fn parse_cli(raw_args: &[String]) -> Result<(), String> {
         "srun" => run_sing_run_cmd(&args[1..]),
         "-h" | "--help" | "help" => {
             println!(
-                "HiddifyCli (pure-Rust hiddify-core {} / sing-box {})\nCommands: core, core-service, tunnel, admin_bgservice, parse, build, run, srun, version",
+                "HiddifyCli (pure-Rust hiddify-core {} / sing-box {})\nCommands: app, core, core-service, tunnel, admin_bgservice, parse, build, run, srun, version",
                 core_version(),
                 libbox::version()
             );
@@ -198,6 +211,8 @@ fn run_core_cmd(args: &[String]) -> i32 {
         return 1;
     }
 
+    let listen_addr = mgr.grpc_listen_address(setup_mode);
+    write_core_line(&format!("{CORE_LISTEN_PREFIX}{listen_addr}"));
     let cert_b64 = mgr
         .mtls
         .server_public_key_pem()
@@ -293,6 +308,193 @@ fn run_core_service_cmd(args: &[String]) -> i32 {
     });
     let _ = done_rx.recv_timeout(Duration::from_secs(8));
     0
+}
+
+#[derive(Deserialize)]
+struct AppControlFileInfo {
+    address: String,
+    server_certificate: String,
+}
+
+fn run_app_cmd(args: &[String]) -> Result<(), String> {
+    let mut app_dir = std::env::var("HIDDIFY_APP_DIR").unwrap_or_default();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if positional.is_empty() && arg == "--app-dir" {
+            if let Some(v) = args.get(i + 1) {
+                app_dir = v.clone();
+                i += 2;
+                continue;
+            }
+            return Err("missing value for --app-dir".to_string());
+        }
+        if positional.is_empty() {
+            if let Some(v) = arg.strip_prefix("--app-dir=") {
+                app_dir = v.to_string();
+                i += 1;
+                continue;
+            }
+            if matches!(arg, "-h" | "--help") {
+                println!(
+                    "Usage: HiddifyCli app [--app-dir <dir>] <command> [args]\n\nCommands:\n  status | connect | disconnect | toggle\n  profiles | profile <name or id>\n  proxies | proxy <name>\n  mode <proxy|system-proxy|vpn>"
+                );
+                return Ok(());
+            }
+        }
+        positional.push(args[i].clone());
+        i += 1;
+    }
+    let Some(command) = positional.first().cloned() else {
+        return Err("usage: HiddifyCli app [--app-dir <dir>] <command> [args]".to_string());
+    };
+    let cmd_args = positional[1..].to_vec();
+
+    let dir = find_app_dir(&app_dir)?;
+    let grpc_dir = dir.join("grpc");
+    let control_path = grpc_dir.join(APP_CONTROL_FILE);
+    let raw = fs::read(&control_path)
+        .map_err(|e| format!("the app is not running here ({e})"))?;
+    let info: AppControlFileInfo = serde_json::from_slice(&raw)
+        .map_err(|_| format!("unreadable {}", control_path.display()))?;
+    if info.address.is_empty() || info.server_certificate.is_empty() {
+        return Err(format!("unreadable {}", control_path.display()));
+    }
+    let client_cert = fs::read(grpc_dir.join("client.crt"))
+        .map_err(|e| format!("read the app's client certificate: {e}"))?;
+    let client_key = fs::read(grpc_dir.join("client.key"))
+        .map_err(|e| format!("read the app's client certificate: {e}"))?;
+    let tls_cfg = build_pinned_mtls_client_config(
+        info.server_certificate.as_bytes(),
+        &client_cert,
+        &client_key,
+    )?;
+    let connector = TlsConnector::from(tls_cfg);
+    let address = info.address;
+
+    let mgr = global_core();
+    let msg = mgr.rt.block_on(async move {
+        let ep = Endpoint::try_from("http://127.0.0.1:1").map_err(|e| e.to_string())?;
+        let ch = tokio::time::timeout(
+            Duration::from_secs(10),
+            ep.connect_with_connector(service_fn(move |_: Uri| {
+                let conn = connector.clone();
+                let addr = address.clone();
+                async move {
+                    let tcp = TcpStream::connect(&addr).await?;
+                    let sni = ServerName::from(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                    let tls = conn.connect(sni, tcp).await?;
+                    Ok::<_, io::Error>(TokioIo::new(tls))
+                }
+            })),
+        )
+        .await
+        .map_err(|_| "connect to the running app timed out".to_string())?
+        .map_err(|e| format!("connect to the running app: {e}"))?;
+
+        let mut client = CoreClient::new(ch);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(180),
+            client.app_control(AppControlRequest {
+                id: String::new(),
+                command,
+                args: cmd_args,
+            }),
+        )
+        .await
+        .map_err(|_| "the app did not answer".to_string())?
+        .map_err(|status| status.message().to_string())?
+        .into_inner();
+        if !resp.ok {
+            return Err(resp.message);
+        }
+        Ok::<String, String>(resp.message)
+    })?;
+    if !msg.is_empty() {
+        println!("{msg}");
+    }
+    Ok(())
+}
+
+fn find_app_dir(given: &str) -> Result<PathBuf, String> {
+    if !given.is_empty() {
+        return Ok(PathBuf::from(given));
+    }
+    let mut found: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for base in app_dir_candidates() {
+        let control = base.join("grpc").join(APP_CONTROL_FILE);
+        if let Ok(meta) = fs::metadata(&control) {
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            found.push((base, mtime));
+        }
+    }
+    if found.is_empty() {
+        return Err(
+            "the app is not running, or its folder was not found: give it with --app-dir"
+                .to_string(),
+        );
+    }
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(found[0].0.clone())
+}
+
+fn app_dir_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let push_children = |parent: PathBuf, dst: &mut Vec<PathBuf>| {
+        if let Ok(rd) = fs::read_dir(parent) {
+            for entry in rd.flatten() {
+                dst.push(entry.path());
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".local").join("share")));
+        if let Some(d) = data {
+            out.push(d.join("hiddify"));
+            out.push(d.join("app.hiddify.com"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            push_children(PathBuf::from(app_data).join("Hiddify"), &mut out);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(ref h) = home {
+            push_children(h.join("Library").join("Application Support"), &mut out);
+            let containers = h.join("Library").join("Containers");
+            if let Ok(rd) = fs::read_dir(containers) {
+                for entry in rd.flatten() {
+                    push_children(
+                        entry
+                            .path()
+                            .join("Data")
+                            .join("Library")
+                            .join("Application Support"),
+                        &mut out,
+                    );
+                }
+            }
+        }
+    }
+    let _ = (&home, &push_children);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("..").join("data"));
+            out.push(dir.join("data"));
+        }
+    }
+    out
 }
 
 fn run_admin_bg_cmd(args: &[String]) -> Result<(), String> {
@@ -458,6 +660,8 @@ fn run_build_cmd(args: &[String]) -> Result<(), String> {
 fn run_hiddify_run_cmd(args: &[String]) -> Result<(), String> {
     let mut config_path = String::new();
     let mut settings_path = String::new();
+    let mut listen = "127.0.0.1:17078".to_string();
+    let mut web_port: Option<u16> = None;
     let mut router_mode = false;
     let mut i = 0;
     while i < args.len() {
@@ -476,8 +680,28 @@ fn run_hiddify_run_cmd(args: &[String]) -> Result<(), String> {
                     continue;
                 }
             }
+            "--listen" => {
+                if let Some(v) = args.get(i + 1) {
+                    listen = v.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--web-port" => {
+                if let Some(v) = args.get(i + 1) {
+                    web_port = v.parse::<u16>().ok();
+                    i += 2;
+                    continue;
+                }
+            }
             "--router" => {
                 router_mode = true;
+            }
+            other if other.starts_with("--listen=") => {
+                listen = other["--listen=".len()..].to_string();
+            }
+            other if other.starts_with("--web-port=") => {
+                web_port = other["--web-port=".len()..].parse::<u16>().ok();
             }
             other if !other.starts_with('-') && config_path.is_empty() => {
                 config_path = other.to_string();
@@ -490,20 +714,22 @@ fn run_hiddify_run_cmd(args: &[String]) -> Result<(), String> {
         return Err("missing --config <path>".to_string());
     }
 
+    let mode = SetupMode::GrpcNormalInsecure;
     let mgr = global_core();
     mgr.setup(
         &SetupRequest {
             base_path: "./".into(),
             working_dir: "./".into(),
             temp_dir: "./tmp".into(),
-            listen: "127.0.0.1:17078".into(),
-            mode: SetupMode::GrpcNormalInsecure as i32,
+            listen,
+            mode: mode as i32,
             ..Default::default()
         },
         None,
     )?;
+    println!("gRPC API on {}", mgr.grpc_listen_address(mode));
 
-    if !settings_path.is_empty() || router_mode {
+    if !settings_path.is_empty() || router_mode || web_port.is_some() {
         let mut hopt = if !settings_path.is_empty() {
             let s = fs::read_to_string(&settings_path)
                 .map_err(|e| format!("read {settings_path}: {e}"))?;
@@ -513,6 +739,9 @@ fn run_hiddify_run_cmd(args: &[String]) -> Result<(), String> {
         };
         if router_mode {
             hopt.router_mode = true;
+        }
+        if let Some(p) = web_port {
+            hopt.clash_api_port = p;
         }
         *mgr.hiddify_options.write() = hopt;
     }

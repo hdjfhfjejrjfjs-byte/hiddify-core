@@ -72,6 +72,24 @@ const SERVICES: &[ServiceDef] = &[
         about: "Checks Antigravity availability by exit country and antigravity.google response.",
     },
     ServiceDef {
+        id: "notebooklm",
+        category: ServiceCategory::Ai,
+        url: "https://notebooklm.google.com/",
+        about: "Opens notebooklm.google.com and checks exit country against Google's Gemini/NotebookLM region list.",
+    },
+    ServiceDef {
+        id: "qwen",
+        category: ServiceCategory::Ai,
+        url: "https://chat.qwen.ai/",
+        about: "Opens chat.qwen.ai and checks for access refusal or regional unavailability notices.",
+    },
+    ServiceDef {
+        id: "meta_ai",
+        category: ServiceCategory::Ai,
+        url: "https://www.meta.ai/",
+        about: "Opens meta.ai and checks for regional unavailability or sanctioned exit countries.",
+    },
+    ServiceDef {
         id: "netflix",
         category: ServiceCategory::Streaming,
         url: "https://www.netflix.com/title/81280792",
@@ -82,6 +100,12 @@ const SERVICES: &[ServiceDef] = &[
         category: ServiceCategory::Streaming,
         url: "https://www.youtube.com/premium",
         about: "Checks youtube.com/premium for an offered plan (price or trial button).",
+    },
+    ServiceDef {
+        id: "youtube_music",
+        category: ServiceCategory::Streaming,
+        url: "https://www.youtube.com/musicpremium",
+        about: "Checks youtube.com/musicpremium for an offered plan (price or trial button).",
     },
     ServiceDef {
         id: "spotify",
@@ -98,8 +122,8 @@ const SERVICES: &[ServiceDef] = &[
     ServiceDef {
         id: "tiktok",
         category: ServiceCategory::Social,
-        url: "https://www.tiktok.com/api/v1/web/region/",
-        about: "Queries TikTok region endpoint through the proxy.",
+        url: "https://www.tiktok.com/",
+        about: "Opens tiktok.com and reads the page region, falling back to the exit IP country when absent.",
     },
     ServiceDef {
         id: "google_search",
@@ -118,6 +142,12 @@ const SERVICES: &[ServiceDef] = &[
         category: ServiceCategory::Social,
         url: "https://store.steampowered.com/",
         about: "Requests store.steampowered.com and inspects accessibility.",
+    },
+    ServiceDef {
+        id: "playstation",
+        category: ServiceCategory::IpReputation,
+        url: "https://www.playstation.com/",
+        about: "Opens playstation.com without following redirects and inspects CDN refusal and locale redirect.",
     },
     ServiceDef {
         id: "ip_type",
@@ -163,13 +193,17 @@ async fn http_get_over_outbound(
             Some(q) => format!("{}?{q}", parsed.path()),
             None => parsed.path().to_string(),
         };
-        let req = Request::builder()
+        let mut req_builder = Request::builder()
             .method("GET")
             .uri(if path_q.is_empty() { "/" } else { &path_q })
             .header("Host", host)
             .header("User-Agent", CHROME_UA)
             .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Connection", "close")
+            .header("Connection", "close");
+        if raw_url.contains("youtube.com/premium") || raw_url.contains("youtube.com/musicpremium") {
+            req_builder = req_builder.header("Cookie", "SOCS=CAI; CONSENT=YES+");
+        }
+        let req = req_builder
             .body(Empty::<Bytes>::new())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
@@ -384,6 +418,92 @@ async fn lookup_exit_address(
     None
 }
 
+const REGION_OF_ADDRESS_DETAIL: &str = "the page tells no region: the country of the address";
+
+const GEMINI_COUNTRIES: &str = "AD AE AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BW BZ CA CC CD CF CG CH CI CK CL CM CO CR CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IS IT JE JM JO JP KE KG KH KI KM KN KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW";
+
+fn is_gemini_country(cc: &str) -> bool {
+    let upper = cc.trim().to_ascii_uppercase();
+    upper.len() == 2 && GEMINI_COUNTRIES.split_ascii_whitespace().any(|c| c == upper)
+}
+
+fn is_sanctioned(cc: &str) -> bool {
+    matches!(
+        cc.trim().to_ascii_uppercase().as_str(),
+        "CN" | "HK" | "MO" | "RU" | "BY" | "IR" | "KP" | "CU" | "SY"
+    )
+}
+
+fn is_tiktok_absent(cc: &str) -> bool {
+    matches!(cc.trim().to_ascii_uppercase().as_str(), "CN" | "HK" | "IN")
+}
+
+fn is_playstation_absent(cc: &str) -> bool {
+    matches!(
+        cc.trim().to_ascii_uppercase().as_str(),
+        "RU" | "BY" | "IR" | "KP" | "CU" | "SY"
+    )
+}
+
+fn has_service_unavailable(lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "not available in your ",
+        "not yet available in your ",
+        "not currently available in your ",
+        "not supported in your ",
+        "not yet supported in your ",
+        "not currently supported in your ",
+        "not offered in your ",
+        "not yet offered in your ",
+        "not currently offered in your ",
+        "isn't available in your ",
+        "isn't supported in your ",
+        "isn't offered in your ",
+    ];
+    PREFIXES.iter().any(|p| {
+        lower.find(p).is_some_and(|idx| {
+            let rest = &lower[idx + p.len()..];
+            rest.starts_with("country") || rest.starts_with("region") || rest.starts_with("location")
+        })
+    })
+}
+
+fn extract_tiktok_region(text: &str) -> Option<String> {
+    let needle = "\"region\":\"";
+    let start = text.find(needle)? + needle.len();
+    let rest = text.get(start..start + 3)?;
+    let bytes = rest.as_bytes();
+    if bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_uppercase() && bytes[2] == b'"' {
+        Some(rest[..2].to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_playstation_locale_country(location: &str) -> Option<String> {
+    let path = if location.contains("://") {
+        url::Url::parse(location).ok()?.path().to_string()
+    } else {
+        location.split('?').next().unwrap_or("").to_string()
+    };
+    let first_seg = path.strip_prefix('/')?.split('/').next()?;
+    let parts: Vec<&str> = first_seg.split('-').collect();
+    let cc = match parts.as_slice() {
+        [lang, country] if lang.len() == 2 && country.len() == 2 => *country,
+        [lang, script, country]
+            if lang.len() == 2 && script.len() == 4 && country.len() == 2 =>
+        {
+            *country
+        }
+        _ => return None,
+    };
+    if cc.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(cc.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
 fn evaluate_service(
     def: &ServiceDef,
     step: ServiceCheckStep,
@@ -454,7 +574,100 @@ fn evaluate_service(
                     (ServiceStatus::Available, cc, String::new())
                 }
             }
-            "youtube_premium" => {
+            "notebooklm" => {
+                if step.location.contains("/sorry/") || lower.contains("unusual traffic") {
+                    (
+                        ServiceStatus::Blocked,
+                        String::new(),
+                        "Google asks for a CAPTCHA".to_string(),
+                    )
+                } else if step.code == 403 || step.code == 451 {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        format!("HTTP {}", step.code),
+                    )
+                } else if !(200..400).contains(&step.code) {
+                    (
+                        ServiceStatus::Unknown,
+                        default_region,
+                        format!("unexpected response (HTTP {})", step.code),
+                    )
+                } else if default_region.is_empty() {
+                    (
+                        ServiceStatus::Failed,
+                        String::new(),
+                        "the address's country is not known".to_string(),
+                    )
+                } else if is_gemini_country(&default_region) {
+                    (ServiceStatus::Available, default_region, String::new())
+                } else {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        "not offered in this region".to_string(),
+                    )
+                }
+            }
+            "qwen" => {
+                if step.code == 403 || step.code == 451 {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        format!("HTTP {}", step.code),
+                    )
+                } else if has_service_unavailable(&lower) {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        "not offered in this region".to_string(),
+                    )
+                } else if (200..400).contains(&step.code) {
+                    (ServiceStatus::Available, default_region, String::new())
+                } else {
+                    (
+                        ServiceStatus::Unknown,
+                        default_region,
+                        format!("unexpected response (HTTP {})", step.code),
+                    )
+                }
+            }
+            "meta_ai" => {
+                if step.code == 403 || step.code == 451 {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        format!("HTTP {}", step.code),
+                    )
+                } else if has_service_unavailable(&lower) {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        "not offered in this region".to_string(),
+                    )
+                } else if !(200..400).contains(&step.code) {
+                    (
+                        ServiceStatus::Unknown,
+                        default_region,
+                        format!("unexpected response (HTTP {})", step.code),
+                    )
+                } else if default_region.is_empty() {
+                    (
+                        ServiceStatus::Failed,
+                        String::new(),
+                        "the address's country is not known".to_string(),
+                    )
+                } else if is_sanctioned(&default_region) {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        "not offered in this region".to_string(),
+                    )
+                } else {
+                    (ServiceStatus::Available, default_region, String::new())
+                }
+            }
+            "youtube_premium" | "youtube_music" => {
                 // `c9488207`: YouTube Premium is available only where the page offers a plan
                 // (price or trial button), not just generic "ad-free" text.
                 let has_plan = lower.contains("try it free")
@@ -498,6 +711,62 @@ fn evaluate_service(
                     format!("HTTP {c}"),
                 ),
             },
+            "tiktok" => {
+                if step.code == 403 || step.code == 451 {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        format!("HTTP {}", step.code),
+                    )
+                } else if let Some(region) = extract_tiktok_region(&text) {
+                    (ServiceStatus::Available, region, String::new())
+                } else if step.code == 200 && !default_region.is_empty() {
+                    if is_tiktok_absent(&default_region) {
+                        (
+                            ServiceStatus::Blocked,
+                            default_region,
+                            "not offered in this region".to_string(),
+                        )
+                    } else {
+                        (
+                            ServiceStatus::Available,
+                            default_region,
+                            REGION_OF_ADDRESS_DETAIL.to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        ServiceStatus::Unknown,
+                        default_region,
+                        format!("unexpected response (HTTP {})", step.code),
+                    )
+                }
+            }
+            "playstation" => {
+                if step.code == 403 || step.code == 451 {
+                    (
+                        ServiceStatus::Blocked,
+                        default_region,
+                        format!("HTTP {}", step.code),
+                    )
+                } else if let Some(region) = extract_playstation_locale_country(&step.location) {
+                    if is_playstation_absent(&region) {
+                        (
+                            ServiceStatus::Blocked,
+                            region,
+                            "not offered in this region".to_string(),
+                        )
+                    } else {
+                        (ServiceStatus::Available, region, String::new())
+                    }
+                } else {
+                    (
+                        ServiceStatus::Unknown,
+                        default_region,
+                        format!("unexpected response (HTTP {})", step.code),
+                    )
+                }
+            }
             "wikipedia_editing" => {
                 if lower.contains("\"blockid\"") {
                     (
@@ -702,6 +971,7 @@ pub async fn fetch_url_over_box(
             body: Vec::new(),
             error: FetchUrlError::Other as i32,
             error_detail: "no active proxy outbound".to_string(),
+            via: String::new(),
         };
     };
 
@@ -859,6 +1129,7 @@ pub async fn fetch_url_over_box(
             body,
             error: FetchUrlError::None as i32,
             error_detail: String::new(),
+            via: "vpn".to_string(),
         },
         Ok(Err((kind, detail))) => FetchUrlResponse {
             status_code: 0,
@@ -866,6 +1137,7 @@ pub async fn fetch_url_over_box(
             body: Vec::new(),
             error: kind as i32,
             error_detail: detail,
+            via: String::new(),
         },
         Err(_) => FetchUrlResponse {
             status_code: 0,
@@ -873,6 +1145,7 @@ pub async fn fetch_url_over_box(
             body: Vec::new(),
             error: FetchUrlError::Timeout as i32,
             error_detail: "request timed out".to_string(),
+            via: String::new(),
         },
     }
 }
@@ -903,4 +1176,138 @@ fn classify_tls_err(e: &std::io::Error) -> (FetchUrlError, String) {
         FetchUrlError::Tls
     };
     (kind, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_def(id: &str) -> &'static ServiceDef {
+        SERVICES.iter().find(|s| s.id == id).expect("service def")
+    }
+
+    fn addr(cc: &str) -> ServiceCheckAddress {
+        ServiceCheckAddress {
+            country_code: cc.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn services_include_all_new_upstream_ids() {
+        for id in ["notebooklm", "qwen", "meta_ai", "youtube_music", "playstation"] {
+            assert!(
+                SERVICES.iter().any(|s| s.id == id),
+                "missing service check id: {id}"
+            );
+        }
+        assert_eq!(find_def("playstation").category, ServiceCategory::IpReputation);
+    }
+
+    #[test]
+    fn tiktok_without_region_falls_back_to_exit_address() {
+        let def = find_def("tiktok");
+        let step = ServiceCheckStep {
+            code: 200,
+            ..Default::default()
+        };
+        let us = evaluate_service(def, step.clone(), b"<html>short</html>", Some(&addr("US")));
+        assert_eq!(us.status, ServiceStatus::Available as i32);
+        assert_eq!(us.region, "US");
+        assert_eq!(us.detail, REGION_OF_ADDRESS_DETAIL);
+
+        let cn = evaluate_service(def, step.clone(), b"<html>short</html>", Some(&addr("CN")));
+        assert_eq!(cn.status, ServiceStatus::Blocked as i32);
+        assert_eq!(cn.region, "CN");
+
+        let explicit = evaluate_service(def, step, br#"{"region":"JP"}"#, Some(&addr("CN")));
+        assert_eq!(explicit.status, ServiceStatus::Available as i32);
+        assert_eq!(explicit.region, "JP");
+    }
+
+    #[test]
+    fn playstation_notebooklm_qwen_meta_ai_and_yt_music_verdicts() {
+        let ps = find_def("playstation");
+        let ps_us = evaluate_service(
+            ps,
+            ServiceCheckStep {
+                code: 302,
+                location: "https://www.playstation.com/en-us/".into(),
+                ..Default::default()
+            },
+            b"",
+            None,
+        );
+        assert_eq!(ps_us.status, ServiceStatus::Available as i32);
+        assert_eq!(ps_us.region, "US");
+
+        let ps_hk = evaluate_service(
+            ps,
+            ServiceCheckStep {
+                code: 302,
+                location: "/zh-hant-hk/".into(),
+                ..Default::default()
+            },
+            b"",
+            None,
+        );
+        assert_eq!(ps_hk.status, ServiceStatus::Available as i32);
+        assert_eq!(ps_hk.region, "HK");
+
+        let ps_ru = evaluate_service(
+            ps,
+            ServiceCheckStep {
+                code: 302,
+                location: "/ru-ru/".into(),
+                ..Default::default()
+            },
+            b"",
+            None,
+        );
+        assert_eq!(ps_ru.status, ServiceStatus::Blocked as i32);
+
+        let nb = evaluate_service(
+            find_def("notebooklm"),
+            ServiceCheckStep {
+                code: 200,
+                ..Default::default()
+            },
+            b"ok",
+            Some(&addr("IR")),
+        );
+        assert_eq!(nb.status, ServiceStatus::Blocked as i32);
+
+        let qwen_blocked = evaluate_service(
+            find_def("qwen"),
+            ServiceCheckStep {
+                code: 200,
+                ..Default::default()
+            },
+            b"Qwen is not available in your region.",
+            Some(&addr("US")),
+        );
+        assert_eq!(qwen_blocked.status, ServiceStatus::Blocked as i32);
+
+        let meta_ok = evaluate_service(
+            find_def("meta_ai"),
+            ServiceCheckStep {
+                code: 200,
+                ..Default::default()
+            },
+            b"ok",
+            Some(&addr("US")),
+        );
+        assert_eq!(meta_ok.status, ServiceStatus::Available as i32);
+
+        let ytm = evaluate_service(
+            find_def("youtube_music"),
+            ServiceCheckStep {
+                code: 200,
+                ..Default::default()
+            },
+            b"Try it free for 1 month",
+            Some(&addr("DE")),
+        );
+        assert_eq!(ytm.status, ServiceStatus::Available as i32);
+    }
 }

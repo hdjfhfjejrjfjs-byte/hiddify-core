@@ -35,20 +35,22 @@ use sing_box_option::Options as SingBoxOptions;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio::task::JoinHandle;
 
+use crate::app_control::AppControlRelay;
 use crate::mtls::MtlsState;
 use crate::outbounds::{
-    OUTBOUND_SELECT_TAG, build_outbound_group_list, collect_chain_leaf_hops,
-    current_outbound_display, find_chain_hop, resolve_active_outbound,
+    OUTBOUND_SELECT_TAG, build_outbound_group_list_with_options, collect_chain_leaf_hops,
+    current_outbound_display, find_chain_hop, proxy_use_key, resolve_active_outbound,
 };
 use crate::proto::hcommon::{Response as HResponse, ResponseCode};
 use crate::proto::hcore::{
     ChangeHiddifySettingsRequest, CoreInfoResponse, CoreStates, CrashReport, CrashReportList,
     ExportDiagnosticsRequest, ExportDiagnosticsResponse, LogLevel, LogMessage, LogType,
-    MessageType, OutboundGroupList, ParseRequest, ParseResponse, SelectOutboundRequest,
+    MessageType, OutboundGroupList, ParseRequest, ParseResponse, Protection, SelectOutboundRequest,
     SetupMode, SetupRequest, SpeedTestRequest, StartRequest, SystemInfo, UrlTestRequest,
 };
 use crate::settings::{SettingValue, get_bool_setting, get_string_setting, put_settings};
 use crate::speedtest::{SpeedDirection, SpeedTestManager};
+use crate::used::UsedMarksManager;
 
 pub type CoreStoppedCallback = Arc<dyn Fn(i32, String) + Send + Sync + 'static>;
 
@@ -96,6 +98,10 @@ pub struct CoreManager {
     pub log_seq: AtomicU64,
     pub log_streamed_seq: AtomicU64,
     pub speed_mgr: Arc<SpeedTestManager>,
+    pub used_marks: Arc<UsedMarksManager>,
+    pub app_control: Arc<AppControlRelay>,
+    pub device_pause_lock: Mutex<()>,
+    pub protected_run: AtomicBool,
     pub started_service: RwLock<Option<Arc<StartedService>>>,
     pub command_server: Mutex<Option<(Arc<CommandServer>, JoinHandle<()>)>>,
     pub platform_interface: RwLock<Option<Arc<dyn PlatformInterface>>>,
@@ -115,6 +121,7 @@ pub struct CoreManager {
     pub start_cancel: Mutex<CancelToken>,
     pub run_cancel: Mutex<CancelToken>,
     pub grpc_servers: Mutex<HashMap<i32, CancelToken>>,
+    pub grpc_addresses: Mutex<HashMap<i32, String>>,
 }
 
 static GLOBAL_CORE: OnceLock<Arc<CoreManager>> = OnceLock::new();
@@ -157,6 +164,10 @@ pub fn global_core() -> &'static Arc<CoreManager> {
             log_seq: AtomicU64::new(0),
             log_streamed_seq: AtomicU64::new(0),
             speed_mgr: SpeedTestManager::new(),
+            used_marks: UsedMarksManager::new(),
+            app_control: AppControlRelay::new(),
+            device_pause_lock: Mutex::new(()),
+            protected_run: AtomicBool::new(false),
             started_service: RwLock::new(None),
             command_server: Mutex::new(None),
             platform_interface: RwLock::new(None),
@@ -176,6 +187,7 @@ pub fn global_core() -> &'static Arc<CoreManager> {
             start_cancel: Mutex::new(CancelToken::new()),
             run_cancel: Mutex::new(CancelToken::new()),
             grpc_servers: Mutex::new(HashMap::new()),
+            grpc_addresses: Mutex::new(HashMap::new()),
         });
 
         if std::env::var_os("RUST_TEST_THREADS").is_none() {
@@ -426,6 +438,7 @@ impl CoreManager {
                 || (self.log_level.load(Ordering::Acquire) <= LogLevel::Debug as i32);
         }
         self.speed_mgr.set_working_dir(&working_dir);
+        self.used_marks.set_working_dir(&working_dir);
         let _ = std::env::set_current_dir(&working_dir);
 
         // Clean leftover system proxy from a previous crashed run (desktop modes)
@@ -734,7 +747,7 @@ impl CoreManager {
             }
         };
 
-        let (mut built_json, delegated_proxy, local_proxy) =
+        let (mut built_json, delegated_proxy, local_proxy, protected) =
             match self.build_running_config_json(&req).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -882,6 +895,7 @@ impl CoreManager {
         }
 
         *self.delegated_proxy.write() = delegated_proxy;
+        self.protected_run.store(protected, Ordering::Release);
         *self.started_service.write() = Some(Arc::clone(&ss));
 
         // Start Unix/TCP CommandServer so `LibboxNewStandaloneCommandClient` (iOS Runner) works
@@ -945,6 +959,7 @@ impl CoreManager {
         let wd = self.paths.read().working_dir.clone();
         self.clear_local_system_proxy(&wd);
         *self.delegated_proxy.write() = DelegatedProxyInfo::default();
+        self.protected_run.store(false, Ordering::Release);
         self.speed_mgr.mark_cached_on_stop();
         Ok(self.set_core_status(CoreStates::Stopped, MessageType::Empty, ""))
     }
@@ -983,7 +998,7 @@ impl CoreManager {
         };
 
         let resolved = self.load_or_resolve_start_request(req)?;
-        let (built_json, delegated_proxy, local_proxy) =
+        let (built_json, delegated_proxy, local_proxy, protected) =
             self.build_running_config_json(&resolved).await?;
         let new_opts = SingBoxOptions::from_jsonc_str(&built_json)
             .map_err(|e| format!("decode hot-reload options: {e}"))?;
@@ -1012,6 +1027,7 @@ impl CoreManager {
                     let _ = self.apply_local_system_proxy(&wd, &local_proxy, false);
                 }
                 *self.delegated_proxy.write() = delegated_proxy;
+                self.protected_run.store(protected, Ordering::Release);
                 let run_cancel = self.run_cancel.lock().clone();
                 let restored = if let Some(inst) = ss.instance() {
                     let b = Arc::clone(inst.box_instance());
@@ -1074,16 +1090,20 @@ impl CoreManager {
                 SbLogLevel::Error => LogLevel::Error,
                 SbLogLevel::Fatal | SbLogLevel::Panic => LogLevel::Fatal,
             };
+            let clean = strip_ansi_colors(&entry.message);
             let text = if entry.tag.is_empty() {
-                entry.message
+                clean
             } else {
-                format!("[{}] {}", entry.tag, entry.message)
+                format!("[{}] {clean}", entry.tag)
             };
             (lvl, text)
         };
+        let min_level = mgr.log_level.load(Ordering::Acquire);
         for entry in initial_entries {
             let (lvl, text) = map_entry(entry);
-            mgr.emit_log(lvl, LogType::Service, text);
+            if (lvl as i32) >= min_level {
+                mgr.emit_log(lvl, LogType::Singbox, text);
+            }
         }
         self.rt.spawn(async move {
             loop {
@@ -1093,7 +1113,9 @@ impl CoreManager {
                         match res {
                             Ok(entry) => {
                                 let (lvl, text) = map_entry(entry);
-                                mgr.emit_log(lvl, LogType::Service, text);
+                                if (lvl as i32) >= mgr.log_level.load(Ordering::Acquire) {
+                                    mgr.emit_log(lvl, LogType::Singbox, text);
+                                }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -1577,7 +1599,7 @@ impl CoreManager {
     async fn build_running_config_json(
         &self,
         req: &StartRequest,
-    ) -> Result<(String, DelegatedProxyInfo, DelegatedProxyInfo), String> {
+    ) -> Result<(String, DelegatedProxyInfo, DelegatedProxyInfo, bool), String> {
         let raw_bytes = if !req.config_content.is_empty() {
             req.config_content.as_bytes().to_vec()
         } else if !req.config_path.is_empty() {
@@ -1607,11 +1629,12 @@ impl CoreManager {
                     }
                 }
             }
-            return Ok((out_text, DelegatedProxyInfo::default(), local_proxy));
+            return Ok((out_text, DelegatedProxyInfo::default(), local_proxy, false));
         }
 
-        let (raw_bytes, _, _) = crate::protect::open_protected_config(&raw_bytes, "", false)
+        let (raw_bytes, protection, _) = crate::protect::open_protected_config(&raw_bytes, "", false)
             .map_err(|(e, _)| e)?;
+        let protected = protection != Protection::None;
 
         let hopt = self.hiddify_options.read().clone();
         let parsed_singbox_json = parse_and_validate_profile(&raw_bytes, &hopt).await?;
@@ -1659,7 +1682,7 @@ impl CoreManager {
         }
 
         let final_json = serde_json::to_string_pretty(&root_val).map_err(|e| e.to_string())?;
-        Ok((final_json, delegated, local_proxy))
+        Ok((final_json, delegated, local_proxy, protected))
     }
 
     pub fn read_system_info(&self, prev: Option<&SystemInfo>) -> SystemInfo {
@@ -1701,6 +1724,12 @@ impl CoreManager {
 
         // Wake & priority-probe the newly selected leaf outbound if needed (`h_selected.go:testSelected` parity)
         if let Some(box_inst) = self.box_instance() {
+            if let Some(picked) = box_inst.outbound_manager().outbound(&req.outbound_tag) {
+                if picked.as_group().is_none() {
+                    self.used_marks
+                        .mark_used_now(&proxy_use_key(&box_inst, picked.tag()));
+                }
+            }
             let leaf_tag = resolve_active_outbound(&box_inst, &req.outbound_tag);
             if !leaf_tag.is_empty() {
                 box_inst
@@ -1891,7 +1920,13 @@ impl CoreManager {
 
     pub fn snapshot_outbounds(&self, only_main: bool) -> Option<OutboundGroupList> {
         let box_inst = self.box_instance()?;
-        Some(build_outbound_group_list(&box_inst, &self.speed_mgr, only_main))
+        Some(build_outbound_group_list_with_options(
+            &box_inst,
+            &self.speed_mgr,
+            Some(&self.used_marks),
+            self.protected_run.load(Ordering::Acquire),
+            only_main,
+        ))
     }
 
     pub fn get_lan_ip(&self) -> String {
@@ -1966,24 +2001,85 @@ impl CoreManager {
     }
 
     pub fn pause(&self) {
-        if let Some(ss) = self.started_service.read().as_ref() {
-            ss.pause();
-        }
+        let ss = self.started_service.read().clone();
+        let Some(ss) = ss else {
+            return;
+        };
+        pause_with_lock(
+            &self.device_pause_lock,
+            || {
+                if let Some(inst) = ss.instance() {
+                    inst.box_instance().close_idle_connections();
+                }
+            },
+            || ss.pause(),
+        );
     }
 
     pub fn wake(&self) {
-        if let Some(ss) = self.started_service.read().as_ref() {
-            ss.wake();
-        }
+        self.wake_now();
+    }
+
+    pub fn wake_now(&self) {
+        let ss = self.started_service.read().clone();
+        let Some(ss) = ss else {
+            return;
+        };
+        wake_with_lock(&self.device_pause_lock, || ss.wake_now());
+    }
+
+    pub fn grpc_listen_address(&self, mode: SetupMode) -> String {
+        self.grpc_addresses
+            .lock()
+            .get(&(mode as i32))
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn close_mode(self: &Arc<Self>, mode: SetupMode) {
-        if let Some(tok) = self.grpc_servers.lock().remove(&(mode as i32)) {
+        let key = mode as i32;
+        if let Some(tok) = self.grpc_servers.lock().remove(&key) {
             tok.cancel();
         }
+        self.grpc_addresses.lock().remove(&key);
         let mgr = Arc::clone(self);
         let _ = self.rt.block_on(async move { mgr.stop_service_wait().await });
     }
+}
+
+fn pause_with_lock(lock: &Mutex<()>, close_idle: impl FnOnce(), device_pause: impl FnOnce()) {
+    let _guard = lock.lock();
+    close_idle();
+    device_pause();
+}
+
+fn wake_with_lock(lock: &Mutex<()>, device_wake: impl FnOnce()) {
+    let _guard = lock.lock();
+    device_wake();
+}
+
+fn strip_ansi_colors(message: &str) -> String {
+    let bytes = message.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return message.to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && (bytes[j] == b';' || bytes[j].is_ascii_digit()) {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'm' {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| message.to_string())
 }
 
 pub async fn parse_and_validate_profile(
@@ -2123,6 +2219,9 @@ pub(crate) fn redirect_stderr_to_file(log_path: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) static GLOBAL_CORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod log_level_tests {
     use super::*;
 
@@ -2143,8 +2242,6 @@ mod log_level_tests {
         assert_eq!(core_log_level("warn"), LogLevel::Warning);
         assert_eq!(core_log_level("unknown"), LogLevel::Info);
     }
-
-    static GLOBAL_CORE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_log_level_ends_in_the_core_and_replaced_settings_cancel_old_timer() {
@@ -2242,5 +2339,64 @@ mod log_level_tests {
         assert!(resp_empty.message.is_empty());
 
         core.set_core_status(CoreStates::Stopped, MessageType::Empty, "");
+    }
+
+    #[test]
+    fn test_pause_wake_serialization_never_loses_wake() {
+        use std::sync::mpsc;
+
+        let lock = Arc::new(Mutex::new(()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let lock_p = Arc::clone(&lock);
+        let paused_p = Arc::clone(&paused);
+        let events_p = Arc::clone(&events);
+        let pause_thread = std::thread::spawn(move || {
+            pause_with_lock(
+                &lock_p,
+                || {
+                    events_p.lock().push("close_idle");
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                },
+                || {
+                    paused_p.store(true, Ordering::Release);
+                    events_p.lock().push("pause");
+                },
+            );
+        });
+
+        entered_rx.recv().unwrap();
+
+        let lock_w = Arc::clone(&lock);
+        let paused_w = Arc::clone(&paused);
+        let events_w = Arc::clone(&events);
+        let wake_thread = std::thread::spawn(move || {
+            wake_with_lock(&lock_w, || {
+                paused_w.store(false, Ordering::Release);
+                events_w.lock().push("wake");
+            });
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = release_tx.send(());
+
+        pause_thread.join().unwrap();
+        wake_thread.join().unwrap();
+
+        assert!(!paused.load(Ordering::Acquire));
+        assert_eq!(*events.lock(), vec!["close_idle", "pause", "wake"]);
+    }
+
+    #[test]
+    fn test_strip_ansi_colors() {
+        assert_eq!(strip_ansi_colors("plain line"), "plain line");
+        assert_eq!(
+            strip_ansi_colors("\x1b[32mINFO\x1b[0m [dns] ok \x1b[1;33mwarn\x1b[0m"),
+            "INFO [dns] ok warn"
+        );
     }
 }

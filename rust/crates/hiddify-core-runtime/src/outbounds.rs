@@ -5,12 +5,13 @@ use hiddify_config_conv::builder::chain::{is_chain_extra_security_tag, is_chain_
 use prost_types::Timestamp;
 use sing_box::Box as SingBox;
 use sing_box_common::adapter::{Outbound, OutboundGroup as AdapterGroup, ProxyStatus};
-use sing_box_common::monitoring::URLTestHistory;
+use sing_box_common::monitoring::{ProxyIpInfo, URLTestHistory};
 use sing_box_option::constant::TYPE_SELECTOR;
 use sing_box_option::security::{endpoint_specific_insecure_reason, outbound_insecure_reason};
 
 use crate::proto::hcore::{IpInfo, OutboundGroup, OutboundGroupList, OutboundInfo, Status};
 use crate::speedtest::{SpeedDirection, SpeedTestManager};
+use crate::used::UsedMarksManager;
 
 pub const OUTBOUND_SELECT_TAG: &str = "select";
 
@@ -223,9 +224,56 @@ fn extract_json_server(val: &serde_json::Value) -> (String, u16) {
     (host, port)
 }
 
+pub fn proxy_use_key(box_inst: &SingBox, tag: &str) -> String {
+    let addr = box_inst.outbound_manager().server_address(tag);
+    if addr.is_empty() {
+        tag.to_string()
+    } else {
+        format!("{tag}|{addr}")
+    }
+}
+
+fn map_ip_info(info: &ProxyIpInfo, from_cache: bool) -> IpInfo {
+    IpInfo {
+        ip: info.ip.clone(),
+        country_code: info.country_code.clone(),
+        region: info.region.clone(),
+        city: info.city.clone(),
+        asn: info.asn,
+        org: info.org.clone(),
+        latitude: info.latitude,
+        longitude: info.longitude,
+        postal_code: info.postal_code.clone(),
+        from_cache,
+    }
+}
+
+fn map_server_ip_info(info: &ProxyIpInfo, from_cache: bool, protected: bool) -> IpInfo {
+    let mut msg = map_ip_info(info, from_cache);
+    if protected {
+        msg.ip.clear();
+        msg.region.clear();
+        msg.city.clear();
+        msg.latitude = 0.0;
+        msg.longitude = 0.0;
+        msg.postal_code.clear();
+    }
+    msg
+}
+
 pub fn build_outbound_group_list(
     box_inst: &SingBox,
     speed_mgr: &SpeedTestManager,
+    only_main: bool,
+) -> OutboundGroupList {
+    build_outbound_group_list_with_options(box_inst, speed_mgr, None, false, only_main)
+}
+
+pub fn build_outbound_group_list_with_options(
+    box_inst: &SingBox,
+    speed_mgr: &SpeedTestManager,
+    used_mgr: Option<&UsedMarksManager>,
+    protected: bool,
     only_main: bool,
 ) -> OutboundGroupList {
     let om = box_inst.outbound_manager();
@@ -275,6 +323,7 @@ pub fn build_outbound_group_list(
         let mut sort_delay = 0i32;
         let mut error = String::new();
         let mut ipinfo = None;
+        let mut server_ipinfo = None;
 
         if let Some(h) = hist {
             if h.timestamp_unix_ms > 0 {
@@ -291,18 +340,7 @@ pub fn build_outbound_group_list(
                 error = e.clone();
             }
             if let Some(ref info) = h.ip_info {
-                ipinfo = Some(IpInfo {
-                    ip: info.ip.clone(),
-                    country_code: info.country_code.clone(),
-                    region: info.region.clone(),
-                    city: info.city.clone(),
-                    asn: info.asn,
-                    org: info.org.clone(),
-                    latitude: info.latitude,
-                    longitude: info.longitude,
-                    postal_code: info.postal_code.clone(),
-                    from_cache: info.from_cache,
-                });
+                ipinfo = Some(map_ip_info(info, info.from_cache || h.ip_info_from_cache));
             } else if h.exit_ip.is_some() || !h.country_code.is_empty() {
                 ipinfo = Some(IpInfo {
                     ip: h.exit_ip.map(|ip| ip.to_string()).unwrap_or_default(),
@@ -310,6 +348,13 @@ pub fn build_outbound_group_list(
                     from_cache: h.is_from_cache,
                     ..Default::default()
                 });
+            }
+            if let Some(ref sinfo) = h.server_ip_info {
+                server_ipinfo = Some(map_server_ip_info(
+                    sinfo,
+                    sinfo.from_cache || h.server_ip_info_from_cache,
+                    protected,
+                ));
             }
         }
         if let Some(st_err) = ob.status_error() {
@@ -323,10 +368,17 @@ pub fn build_outbound_group_list(
         } else {
             tag.to_string()
         };
-        let (up_spd, up_testing, up_cached) =
-            speed_mgr.speed_info(SpeedDirection::Upload, &speed_tag);
-        let (dn_spd, dn_testing, dn_cached) =
-            speed_mgr.speed_info(SpeedDirection::Download, &speed_tag);
+        let (up_spd, up_testing, up_queued, up_cached) =
+            speed_mgr.speed_info_full(SpeedDirection::Upload, &speed_tag);
+        let (dn_spd, dn_testing, dn_queued, dn_cached) =
+            speed_mgr.speed_info_full(SpeedDirection::Download, &speed_tag);
+        let last_use = if is_group {
+            0
+        } else {
+            used_mgr
+                .map(|u| u.last_use(&proxy_use_key(box_inst, tag)))
+                .unwrap_or(0)
+        };
 
         let detour = if ob.dependencies().len() == 1 {
             ob.dependencies()[0].clone()
@@ -368,6 +420,10 @@ pub fn build_outbound_group_list(
             insecure_reason,
             deep_search_available,
             needs_upgrade: Vec::new(),
+            last_use,
+            server_ipinfo,
+            upload_queued: up_queued,
+            download_queued: dn_queued,
         };
         cache.insert(tag.to_string(), info.clone());
         Some(info)
@@ -473,5 +529,36 @@ mod tests {
         let hop = main_list.chain_hop.expect("chain_hop populated");
         assert_eq!(hop.tag, "🔒 Extra Security · WARP · Auto §hide§");
         assert_eq!(hop.tag_display, "🔒 Extra Security · WARP · Auto");
+    }
+
+    #[test]
+    fn server_ipinfo_redacts_address_fields_when_protected() {
+        let raw = ProxyIpInfo {
+            ip: "203.0.113.10".into(),
+            country_code: "DE".into(),
+            region: "Hesse".into(),
+            city: "Frankfurt".into(),
+            asn: 24940,
+            org: "Hetzner".into(),
+            latitude: 50.1,
+            longitude: 8.6,
+            postal_code: "60311".into(),
+            from_cache: false,
+        };
+        let open = map_server_ip_info(&raw, false, false);
+        assert_eq!(open.ip, "203.0.113.10");
+        assert_eq!(open.city, "Frankfurt");
+        assert_eq!(open.country_code, "DE");
+
+        let redacted = map_server_ip_info(&raw, true, true);
+        assert!(redacted.ip.is_empty());
+        assert!(redacted.region.is_empty());
+        assert!(redacted.city.is_empty());
+        assert!(redacted.postal_code.is_empty());
+        assert_eq!(redacted.latitude, 0.0);
+        assert_eq!(redacted.longitude, 0.0);
+        assert_eq!(redacted.country_code, "DE");
+        assert_eq!(redacted.org, "Hetzner");
+        assert!(redacted.from_cache);
     }
 }

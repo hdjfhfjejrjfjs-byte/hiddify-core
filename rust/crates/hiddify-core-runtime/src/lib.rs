@@ -3,9 +3,14 @@
 //! Replaces the legacy Go `v2/hcore`, `v2/hcore/adminbg`, `v2/hcore/adminbgservice`,
 //! `v2/hcore/tunnel`, `v2/db`, and `cmd/*` packages on top of the pure-Rust `hiddify-sing-box` `v5`.
 
+pub mod app_control;
 pub mod cli;
+pub mod connections;
+mod dns_wire;
+pub mod fetch;
 pub mod grpc_server;
 pub mod mtls;
+pub mod network_check;
 pub mod outbounds;
 pub mod protect;
 pub mod proto;
@@ -14,15 +19,18 @@ pub mod settings;
 pub mod speedtest;
 pub mod state;
 pub mod tunnel;
+pub mod used;
 
 pub use cli::parse_cli;
-pub use grpc_server::{start_grpc_server_by_mode, start_standalone_core_grpc_server};
+pub use grpc_server::{
+    grpc_listen_address, start_grpc_server_by_mode, start_standalone_core_grpc_server,
+};
 pub use state::{
     CoreManager, CoreStoppedCallback, build_id, core_commit, core_version, global_core,
 };
 pub use tunnel::{
     TunnelOptions, tunnel_apply, tunnel_find_connection_owner, tunnel_pause, tunnel_reload,
-    tunnel_start, tunnel_stop, tunnel_stop_engine, tunnel_wake,
+    tunnel_start, tunnel_stop, tunnel_stop_engine, tunnel_wake, tunnel_wake_now,
 };
 
 #[cfg(test)]
@@ -211,6 +219,7 @@ mod tests {
 
     #[test]
     fn test_mtls_grpc_dynamic_client_cert_and_core_lifecycle() {
+        let _guard = crate::state::GLOBAL_CORE_TEST_LOCK.lock();
         let dir = std::env::temp_dir().join(format!("hcore_mtls_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

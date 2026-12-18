@@ -19,18 +19,22 @@ use tonic::transport::server::{Connected, TcpConnectInfo};
 use tonic::{Request, Response, Status, Streaming};
 use tower::{Layer, Service};
 
+use crate::app_control::APP_CONTROL_TIMEOUT;
 use crate::proto::adminbgservice::hiddify_admin_bg_server::HiddifyAdminBgServer;
 use crate::proto::hcommon::{Empty, Response as HResponse, ResponseCode};
 use crate::proto::hcore::core_server::{Core, CoreServer};
 use crate::proto::hcore::{
-    AdminBgServiceDecision, ChangeHiddifySettingsRequest, CloseRequest, ConfigEncryptRequest,
-    ConfigEncryptResponse, ConfigInspectRequest, ConfigInspectResponse, CoreInfoResponse,
-    CrashReportList, DeepSearchRequest, EncodifyDecodeRequest, EncodifyDecodeResponse,
-    EncodifyEncodeRequest, EncodifyEncodeResponse, EnsureAdminBgServiceEvent,
-    EnsureAdminBgServiceRequest, ExportDiagnosticsRequest, ExportDiagnosticsResponse,
-    FetchUrlRequest, FetchUrlResponse, GenerateWarpConfigRequest, IsAdminResponse, LanipResponse,
-    LogLevel, LogMessage, LogRequest, NeedAdminBgServiceRequest, NeedAdminBgServiceResponse,
-    OutboundGroupList, ParseRequest, ParseResponse, SelectOutboundRequest, ServiceCheckReport,
+    AdminBgServiceDecision, AppControlRequest, AppControlResponse, ChangeHiddifySettingsRequest,
+    CloseConnectionRequest, CloseRequest, ConfigEncryptRequest, ConfigEncryptResponse,
+    ConfigInspectRequest, ConfigInspectResponse, ConnectionList, ConnectionsRequest,
+    CoreInfoResponse, CrashReportList, DeepSearchRequest, DownloadFileProgress,
+    DownloadFileRequest, EncodifyDecodeRequest, EncodifyDecodeResponse, EncodifyEncodeRequest,
+    EncodifyEncodeResponse, EnsureAdminBgServiceEvent, EnsureAdminBgServiceRequest,
+    ExportDiagnosticsRequest, ExportDiagnosticsResponse, FetchUrlRequest, FetchUrlResponse,
+    FilternetReportEvent, FilternetReportRequest, GenerateWarpConfigRequest, IsAdminResponse,
+    LanipResponse, LogLevel, LogMessage, LogRequest, LogType, NeedAdminBgServiceRequest,
+    NeedAdminBgServiceResponse, NetworkCheckReport, OutboundGroupList, ParseRequest, ParseResponse,
+    RouteTestRequest, RouteTestResponse, SelectOutboundRequest, ServiceCheckReport,
     ServiceCheckRequest, SetSystemProxyEnabledRequest, SetupMode, SetupRequest, SpeedTestRequest,
     StartRequest, SystemInfo, SystemProxyStatus, UrlTestRequest, WarpAccount,
     WarpGenerationResponse, WarpWireguardConfig,
@@ -138,6 +142,10 @@ pub fn allow_core_method(path: &str) -> bool {
             | "/hcore.Core/ExportDiagnostics"
             | "/hcore.Core/StartDeepSearch"
             | "/hcore.Core/CheckServices"
+            | "/hcore.Core/ClearUsedMarks"
+            | "/hcore.Core/ConnectionsListener"
+            | "/hcore.Core/CloseConnection"
+            | "/hcore.Core/TestRoute"
     )
 }
 
@@ -278,6 +286,7 @@ impl CoreGrpcService {
         tokio::spawn(async move {
             let mut core_rx = mgr.core_info_tx.subscribe();
             let mut speed_rx = mgr.speed_mgr.subscribe();
+            let mut used_rx = mgr.used_marks.subscribe();
             let mut last_sent: Option<OutboundGroupList> = None;
 
             if let Some(initial) = mgr.snapshot_outbounds(only_main) {
@@ -332,6 +341,12 @@ impl CoreGrpcService {
                         }
                     }
                     res = speed_rx.recv() => {
+                        match res {
+                            Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => true,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    res = used_rx.recv() => {
                         match res {
                             Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => true,
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -795,9 +810,11 @@ impl Core for CoreGrpcService {
         let mgr = Arc::clone(&self.mgr);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            if let Some(tok) = mgr.grpc_servers.lock().remove(&(mode as i32)) {
+            let key = mode as i32;
+            if let Some(tok) = mgr.grpc_servers.lock().remove(&key) {
                 tok.cancel();
             }
+            mgr.grpc_addresses.lock().remove(&key);
         });
         Ok(Response::new(Empty {}))
     }
@@ -881,13 +898,26 @@ impl Core for CoreGrpcService {
             ));
         }
         let req = request.into_inner();
-        let Some(box_inst) = self.mgr.box_instance() else {
-            return Err(Status::failed_precondition("core is not running"));
-        };
-        let cancel = self.mgr.run_cancel.lock().clone();
-        Ok(Response::new(
-            crate::service_check::fetch_url_over_box(&box_inst, &cancel, &req).await,
-        ))
+        crate::fetch::fetch_url(&self.mgr, &req)
+            .await
+            .map(Response::new)
+    }
+
+    type DownloadFileStream = BoxStream<DownloadFileProgress>;
+
+    async fn download_file(
+        &self,
+        request: Request<DownloadFileRequest>,
+    ) -> Result<Response<Self::DownloadFileStream>, Status> {
+        if self.tunnel_restricted {
+            return Err(Status::permission_denied(
+                "DownloadFile is not allowed on the tunnel control service",
+            ));
+        }
+        let req = request.into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        crate::fetch::spawn_download_file(Arc::clone(&self.mgr), req, tx)?;
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn start_deep_search(
@@ -959,6 +989,149 @@ impl Core for CoreGrpcService {
             &request.into_inner(),
         )))
     }
+
+    async fn clear_used_marks(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<HResponse>, Status> {
+        match self.mgr.used_marks.clear() {
+            Ok(()) => Ok(Response::new(HResponse {
+                code: ResponseCode::Ok as i32,
+                message: String::new(),
+            })),
+            Err(err) => {
+                self.mgr.emit_log(
+                    LogLevel::Warning,
+                    LogType::Core,
+                    format!("clearing the used marks: {err}"),
+                );
+                Ok(Response::new(HResponse {
+                    code: ResponseCode::Failed as i32,
+                    message: err,
+                }))
+            }
+        }
+    }
+
+    type NetworkCheckStream = BoxStream<NetworkCheckReport>;
+
+    async fn network_check(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<Self::NetworkCheckStream>, Status> {
+        if self.tunnel_restricted {
+            return Err(Status::permission_denied(
+                "NetworkCheck is not allowed on the tunnel control service",
+            ));
+        }
+        let (tx, rx) = mpsc::channel(32);
+        crate::network_check::spawn_network_check(tx);
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    type FilternetReportStream = BoxStream<FilternetReportEvent>;
+
+    async fn filternet_report(
+        &self,
+        _request: Request<FilternetReportRequest>,
+    ) -> Result<Response<Self::FilternetReportStream>, Status> {
+        Err(Status::unimplemented(
+            "FilternetReport requires github.com/v7lthronyx1/filternet (not yet ported to Rust)",
+        ))
+    }
+
+    type ConnectionsListenerStream = BoxStream<ConnectionList>;
+
+    async fn connections_listener(
+        &self,
+        request: Request<ConnectionsRequest>,
+    ) -> Result<Response<Self::ConnectionsListenerStream>, Status> {
+        let (tx, rx) = mpsc::channel(16);
+        crate::connections::spawn_connections_listener(
+            Arc::clone(&self.mgr),
+            request.into_inner(),
+            tx,
+        );
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn close_connection(
+        &self,
+        request: Request<CloseConnectionRequest>,
+    ) -> Result<Response<HResponse>, Status> {
+        crate::connections::close_connection(&self.mgr, &request.into_inner()).map(Response::new)
+    }
+
+    async fn test_route(
+        &self,
+        request: Request<RouteTestRequest>,
+    ) -> Result<Response<RouteTestResponse>, Status> {
+        Ok(Response::new(
+            crate::connections::test_route(&self.mgr, &request.into_inner()).await,
+        ))
+    }
+
+    type AppControlListenerStream = BoxStream<AppControlRequest>;
+
+    async fn app_control_listener(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<Self::AppControlListenerStream>, Status> {
+        if self.tunnel_restricted {
+            return Err(Status::permission_denied(
+                "AppControlListener is not allowed on the tunnel control service",
+            ));
+        }
+        let relay = Arc::clone(&self.mgr.app_control);
+        let (listener_id, mut rx_req) = relay.subscribe();
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    item = rx_req.recv() => match item {
+                        Some(req) => {
+                            if tx.send(Ok(req)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+            relay.unsubscribe(listener_id);
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn app_control_reply(
+        &self,
+        request: Request<AppControlResponse>,
+    ) -> Result<Response<Empty>, Status> {
+        if self.tunnel_restricted {
+            return Err(Status::permission_denied(
+                "AppControlReply is not allowed on the tunnel control service",
+            ));
+        }
+        self.mgr.app_control.reply(request.into_inner());
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn app_control(
+        &self,
+        request: Request<AppControlRequest>,
+    ) -> Result<Response<AppControlResponse>, Status> {
+        if self.tunnel_restricted {
+            return Err(Status::permission_denied(
+                "AppControl is not allowed on the tunnel control service",
+            ));
+        }
+        self.mgr
+            .app_control
+            .request(request.into_inner(), APP_CONTROL_TIMEOUT)
+            .await
+            .map(Response::new)
+    }
 }
 
 fn bind_std_tcp(listen_addr: &str) -> Result<std::net::TcpListener, String> {
@@ -976,6 +1149,25 @@ fn bind_std_tcp(listen_addr: &str) -> Result<std::net::TcpListener, String> {
     Ok(std_lis)
 }
 
+pub fn grpc_listen_address(mgr: &CoreManager, mode: SetupMode) -> String {
+    mgr.grpc_listen_address(mode)
+}
+
+fn listens_on(address: &str, listen: &str) -> bool {
+    if address == listen || listen.is_empty() {
+        return true;
+    }
+    let Ok(req_addr) = listen.parse::<SocketAddr>() else {
+        return false;
+    };
+    if req_addr.port() != 0 {
+        return false;
+    }
+    address
+        .parse::<SocketAddr>()
+        .is_ok_and(|bound| bound.ip() == req_addr.ip())
+}
+
 /// Starts a `Core` + `Hello` gRPC server according to `SetupMode` (`mTLS` for `GRPC_NORMAL` &
 /// `GRPC_BACKGROUND`, cleartext `h2c` for `GRPC_NORMAL_INSECURE` & `GRPC_BACKGROUND_INSECURE`).
 pub fn start_grpc_server_by_mode(
@@ -983,10 +1175,28 @@ pub fn start_grpc_server_by_mode(
     listen_addr: &str,
     mode: SetupMode,
 ) -> Result<(), String> {
+    let mode_key = mode as i32;
     {
-        let existing = mgr.grpc_servers.lock();
-        if existing.contains_key(&(mode as i32)) {
-            return Ok(());
+        let mut servers = mgr.grpc_servers.lock();
+        if servers.contains_key(&mode_key) {
+            let bound = mgr
+                .grpc_addresses
+                .lock()
+                .get(&mode_key)
+                .cloned()
+                .unwrap_or_default();
+            if listens_on(&bound, listen_addr) {
+                return Ok(());
+            }
+            mgr.emit_log(
+                LogLevel::Warning,
+                LogType::Core,
+                format!("grpcServer moves from {bound} to {listen_addr}"),
+            );
+            if let Some(old_tok) = servers.remove(&mode_key) {
+                old_tok.cancel();
+            }
+            mgr.grpc_addresses.lock().remove(&mode_key);
         }
     }
 
@@ -999,14 +1209,21 @@ pub fn start_grpc_server_by_mode(
     };
 
     let std_lis = bind_std_tcp(listen_addr)?;
+    let actual_addr = std_lis
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| listen_addr.to_string());
     let cancel = CancelToken::new();
-    mgr.grpc_servers.lock().insert(mode as i32, cancel.clone());
+    mgr.grpc_servers.lock().insert(mode_key, cancel.clone());
+    mgr.grpc_addresses.lock().insert(mode_key, actual_addr);
 
     let core_svc = CoreServer::new(CoreGrpcService::new(Arc::clone(mgr), false))
         .accept_compressed(CompressionEncoding::Gzip)
         .send_compressed(CompressionEncoding::Gzip);
     let hello_svc = HelloServer::new(HelloService);
 
+    let cleanup_mgr = Arc::clone(mgr);
+    let cleanup_cancel = cancel.clone();
     mgr.rt.spawn(async move {
         let Ok(listener) = TcpListener::from_std(std_lis) else {
             return;
@@ -1064,6 +1281,13 @@ pub fn start_grpc_server_by_mode(
                     cancel.cancelled().await;
                 })
                 .await;
+        }
+        cleanup_cancel.cancel();
+        let mut servers = cleanup_mgr.grpc_servers.lock();
+        let mut addrs = cleanup_mgr.grpc_addresses.lock();
+        if servers.get(&mode_key).is_some_and(CancelToken::is_cancelled) {
+            servers.remove(&mode_key);
+            addrs.remove(&mode_key);
         }
     });
 
@@ -1176,4 +1400,130 @@ pub fn spawn_tunnel_control_server(
     });
 
     cancel_ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::hcore::CoreStates;
+    use crate::state::{GLOBAL_CORE_TEST_LOCK, global_core};
+
+    #[test]
+    fn test_allow_core_method_parity() {
+        for allowed in [
+            "/hcore.Core/ClearUsedMarks",
+            "/hcore.Core/StartDeepSearch",
+            "/hcore.Core/ConnectionsListener",
+            "/hcore.Core/CloseConnection",
+            "/hcore.Core/TestRoute",
+        ] {
+            assert!(allow_core_method(allowed), "expected allowed: {allowed}");
+        }
+        for denied in [
+            "/hcore.Core/FetchUrl",
+            "/hcore.Core/DownloadFile",
+            "/hcore.Core/NetworkCheck",
+            "/hcore.Core/FilternetReport",
+            "/hcore.Core/AppControl",
+            "/hcore.Core/AppControlListener",
+            "/hcore.Core/AppControlReply",
+            "/hcore.Core/Stop",
+            "/hcore.Core/Close",
+        ] {
+            assert!(!allow_core_method(denied), "expected denied: {denied}");
+        }
+    }
+
+    #[test]
+    fn test_core_close_preserves_service_and_only_cancels_mode() {
+        let _guard = GLOBAL_CORE_TEST_LOCK.lock();
+        let mgr = Arc::clone(global_core());
+        let bg_tok = CancelToken::new();
+        let other_tok = CancelToken::new();
+        let run_tok = CancelToken::new();
+        let start_tok = CancelToken::new();
+        let prev_run = mgr.run_cancel.lock().clone();
+        let prev_start = mgr.start_cancel.lock().clone();
+        let prev_state = mgr.current_state();
+
+        *mgr.run_cancel.lock() = run_tok.clone();
+        *mgr.start_cancel.lock() = start_tok.clone();
+        mgr.core_state
+            .store(CoreStates::Started as i32, std::sync::atomic::Ordering::Release);
+        mgr.grpc_servers
+            .lock()
+            .insert(SetupMode::GrpcBackground as i32, bg_tok.clone());
+        mgr.grpc_addresses.lock().insert(
+            SetupMode::GrpcBackground as i32,
+            "127.0.0.1:17099".to_string(),
+        );
+        mgr.grpc_servers
+            .lock()
+            .insert(SetupMode::GrpcBackgroundInsecure as i32, other_tok.clone());
+
+        let svc = CoreGrpcService::new(Arc::clone(&mgr), false);
+        mgr.rt.block_on(async {
+            svc.close(Request::new(CloseRequest {
+                mode: SetupMode::GrpcBackground as i32,
+            }))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        });
+
+        assert!(bg_tok.is_cancelled());
+        assert!(mgr.grpc_listen_address(SetupMode::GrpcBackground).is_empty());
+        assert!(!other_tok.is_cancelled());
+        assert!(!run_tok.is_cancelled());
+        assert!(!start_tok.is_cancelled());
+        assert_eq!(mgr.current_state(), CoreStates::Started);
+
+        mgr.grpc_servers
+            .lock()
+            .remove(&(SetupMode::GrpcBackgroundInsecure as i32));
+        *mgr.run_cancel.lock() = prev_run;
+        *mgr.start_cancel.lock() = prev_start;
+        mgr.core_state
+            .store(prev_state as i32, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    fn test_filternet_report_returns_unimplemented() {
+        let mgr = Arc::clone(global_core());
+        let svc = CoreGrpcService::new(Arc::clone(&mgr), false);
+        let status = mgr.rt.block_on(async {
+            svc.filternet_report(Request::new(FilternetReportRequest::default()))
+                .await
+                .err()
+                .expect("expected unimplemented")
+        });
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert!(status.message().contains("filternet"));
+    }
+
+    #[test]
+    fn test_listens_on_and_port_zero_binding() {
+        let _guard = GLOBAL_CORE_TEST_LOCK.lock();
+        assert!(listens_on("127.0.0.1:17078", "127.0.0.1:17078"));
+        assert!(listens_on("127.0.0.1:17078", "127.0.0.1:0"));
+        assert!(listens_on("127.0.0.1:17078", ""));
+        assert!(!listens_on("127.0.0.1:17078", "127.0.0.1:17079"));
+        assert!(!listens_on("127.0.0.1:17078", "[::1]:0"));
+
+        let mgr = Arc::clone(global_core());
+        start_grpc_server_by_mode(&mgr, "127.0.0.1:0", SetupMode::GrpcBackgroundInsecure).unwrap();
+        let addr = grpc_listen_address(&mgr, SetupMode::GrpcBackgroundInsecure);
+        let parsed: SocketAddr = addr.parse().expect("valid bound addr");
+        assert_ne!(parsed.port(), 0);
+        if let Some(tok) = mgr
+            .grpc_servers
+            .lock()
+            .remove(&(SetupMode::GrpcBackgroundInsecure as i32))
+        {
+            tok.cancel();
+        }
+        mgr.grpc_addresses
+            .lock()
+            .remove(&(SetupMode::GrpcBackgroundInsecure as i32));
+    }
 }

@@ -305,6 +305,10 @@ pub fn tunnel_wake() {
     global_core().wake();
 }
 
+pub fn tunnel_wake_now() {
+    global_core().wake_now();
+}
+
 pub fn tunnel_find_connection_owner(
     ip_protocol: i32,
     source_ip: &str,
