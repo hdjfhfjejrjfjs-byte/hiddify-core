@@ -788,11 +788,13 @@ impl Core for CoreGrpcService {
     }
 
     async fn close(&self, request: Request<CloseRequest>) -> Result<Response<Empty>, Status> {
+        // Only tear down the requested gRPC server (v2/hcore/pause.go parity):
+        // Android shares one CoreManager between the UI and VPNService, and
+        // App.onPause calls Close(GRPC_NORMAL*) while the tunnel stays running.
         let mode = SetupMode::try_from(request.into_inner().mode).unwrap_or(SetupMode::Old);
         let mgr = Arc::clone(&self.mgr);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = mgr.stop_service_wait().await;
             if let Some(tok) = mgr.grpc_servers.lock().remove(&(mode as i32)) {
                 tok.cancel();
             }
