@@ -77,8 +77,6 @@ sing-usbip = { path = "../hiddify-sing-box/replace/sing-usbip" }
 mieru = { path = "../hiddify-sing-box/replace/mieru" }
 [patch."https://github.com/hdjfhfjejrjfjs-byte/bine.git"]
 bine = { path = "../hiddify-sing-box/replace/bine" }
-[patch."https://github.com/hdjfhfjejrjfjs-byte/headless-client.git"]
-headless-client = { path = "../hiddify-sing-box/replace/headless-client" }
 [patch."https://github.com/hdjfhfjejrjfjs-byte/tailscale.git"]
 tailscale = { path = "../hiddify-sing-box/replace/tailscale" }
 [patch."https://github.com/hdjfhfjejrjfjs-byte/psiphon-tunnel-core.git"]
