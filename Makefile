@@ -62,7 +62,7 @@ endif
 # within a build while updating automatically whenever any source file in hiddify-core / hiddify-sing-box changes.
 HIDDIFY_COMMIT ?= $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
 ifeq ($(strip $(HIDDIFY_BUILD_ID)),)
-HIDDIFY_BUILD_ID := $(shell (git rev-parse HEAD 2>/dev/null; git diff HEAD 2>/dev/null; git -C hiddify-sing-box rev-parse HEAD 2>/dev/null; git -C hiddify-sing-box diff HEAD 2>/dev/null; git -C hiddify-sing-box/replace/sing-tun diff HEAD 2>/dev/null; find rust/crates apple -type f 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 2>/dev/null) | shasum -a 256 | awk '{h=$$1; printf "%s-%s-4%s-8%s-%s", substr(h,1,8), substr(h,9,4), substr(h,14,3), substr(h,18,3), substr(h,21,12)}')
+HIDDIFY_BUILD_ID := $(shell (git rev-parse HEAD 2>/dev/null; git diff HEAD -- rust/crates rust/Cargo.toml rust/Cargo.lock apple 2>/dev/null; git -C hiddify-sing-box rev-parse HEAD 2>/dev/null; git -C hiddify-sing-box diff HEAD 2>/dev/null; git -C hiddify-sing-box/replace/sing-tun diff HEAD 2>/dev/null; find rust/crates apple -type f 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 2>/dev/null) | shasum -a 256 | awk '{h=$$1; printf "%s-%s-4%s-8%s-%s", substr(h,1,8), substr(h,9,4), substr(h,14,3), substr(h,18,3), substr(h,21,12)}')
 endif
 
 WIN_FILE_VERSION=$(shell printf '%s\n' "$(VERSION)" | sed -E 's/^v//; s/-([0-9]+)-g[0-9a-f]+.*$$/.\1/; s/[^0-9.].*$$//; s/\.+$$//' | awk -F. '{ printf "%d.%d.%d.%d", $$1, $$2, $$3, $$4 }')
@@ -85,7 +85,9 @@ EXE_EXT := .exe
 else
 EXE_EXT :=
 endif
-STRIP_UNWIND_BIN = ./rust/target/strip-macho-unwind$(EXE_EXT)
+RUST_TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),./rust/target)
+LAUNCHER_TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),./cmd/launcher/target)
+STRIP_UNWIND_BIN = $(RUST_TARGET_DIR)/strip-macho-unwind$(EXE_EXT)
 
 IOS_TARGET ?= ios
 MACOS_TUNNEL_TARGET ?= macos
@@ -144,7 +146,7 @@ ios-full:
 
 macos-amd64: rust-lib-darwin-amd64
 	mkdir -p $(BINDIR) && \
-	cp -f ./rust/target/x86_64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-amd64.dylib && \
+	cp -f $(RUST_TARGET_DIR)/x86_64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-amd64.dylib && \
 	chmod 0755 $(BINDIR)/$(LIBNAME)-amd64.dylib && \
 	install_name_tool -id "@rpath/$(LIBNAME).dylib" $(BINDIR)/$(LIBNAME)-amd64.dylib && \
 	cp -f ./apple/desktop.h $(BINDIR)/$(LIBNAME)-amd64.h && \
@@ -152,7 +154,7 @@ macos-amd64: rust-lib-darwin-amd64
 
 macos-arm64: rust-lib-darwin-arm64
 	mkdir -p $(BINDIR) && \
-	cp -f ./rust/target/aarch64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib && \
+	cp -f $(RUST_TARGET_DIR)/aarch64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib && \
 	chmod 0755 $(BINDIR)/$(LIBNAME)-arm64.dylib && \
 	install_name_tool -id "@rpath/$(LIBNAME).dylib" $(BINDIR)/$(LIBNAME)-arm64.dylib && \
 	cp -f ./apple/desktop.h $(BINDIR)/$(LIBNAME)-arm64.h && \
@@ -164,8 +166,8 @@ macos-tunnel: $(MACOS_TUNNEL_RUST_DEPS)
 
 macos: rust-lib-darwin-universal
 	mkdir -p $(BINDIR) && \
-	cp -f ./rust/target/x86_64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-amd64.dylib && \
-	cp -f ./rust/target/aarch64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib && \
+	cp -f $(RUST_TARGET_DIR)/x86_64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-amd64.dylib && \
+	cp -f $(RUST_TARGET_DIR)/aarch64-apple-darwin/release/libhiddify_core_rs.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib && \
 	lipo -create $(BINDIR)/$(LIBNAME)-amd64.dylib $(BINDIR)/$(LIBNAME)-arm64.dylib -output $(BINDIR)/$(LIBNAME).dylib && \
 	chmod 0755 $(BINDIR)/$(LIBNAME).dylib && \
 	install_name_tool -id "@rpath/$(LIBNAME).dylib" $(BINDIR)/$(LIBNAME).dylib && \
@@ -199,10 +201,10 @@ windows-amd64: rust-lib-windows-amd64
 	set -euo pipefail && \
 	rm -rf $(BINDIR)/* && \
 	mkdir -p $(BINDIR) && \
-	if [ -f ./rust/target/x86_64-pc-windows-gnu/release/hiddify_core_rs.dll ]; then \
-		cp -f ./rust/target/x86_64-pc-windows-gnu/release/hiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
+	if [ -f $(RUST_TARGET_DIR)/x86_64-pc-windows-gnu/release/hiddify_core_rs.dll ]; then \
+		cp -f $(RUST_TARGET_DIR)/x86_64-pc-windows-gnu/release/hiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
 	else \
-		cp -f ./rust/target/x86_64-pc-windows-gnu/release/libhiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
+		cp -f $(RUST_TARGET_DIR)/x86_64-pc-windows-gnu/release/libhiddify_core_rs.dll $(BINDIR)/$(LIBNAME).dll; \
 	fi && \
 	if [ -f ./hiddify-sing-box/replace/sing-tun/crates/sing-tun-device/assets/wintun/amd64/wintun.dll ]; then \
 		cp -f ./hiddify-sing-box/replace/sing-tun/crates/sing-tun-device/assets/wintun/amd64/wintun.dll $(BINDIR)/wintun.dll; \
@@ -213,15 +215,15 @@ windows-amd64: rust-lib-windows-amd64
 	env $(RUST_BUILD_ENV) \
 		HIDDIFY_WINRES_SYSO="$$( [ -f ./cmd/launcher/admin_windows_amd64.syso ] && printf '%s' "$$(pwd)/cmd/launcher/admin_windows_amd64.syso" )" \
 		cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-admin --target x86_64-pc-windows-gnu && \
-	cp -f ./rust/target/x86_64-pc-windows-gnu/release/hiddify-admin.exe $(BINDIR)/HiddifyAdmin.exe && \
+	cp -f $(RUST_TARGET_DIR)/x86_64-pc-windows-gnu/release/hiddify-admin.exe $(BINDIR)/HiddifyAdmin.exe && \
 	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
 	HIDDIFY_WINRES_SYSO="$$( [ -f ./cmd/launcher/cli_windows_amd64.syso ] && printf '%s' "$$(pwd)/cmd/launcher/cli_windows_amd64.syso" )" \
 		cargo build -j $(JOBS) --manifest-path ./cmd/launcher/Cargo.toml --release --target x86_64-pc-windows-gnu && \
-	cp -f ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/$(WIN_CLINAME).exe && \
+	cp -f $(LAUNCHER_TARGET_DIR)/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/$(WIN_CLINAME).exe && \
 	HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR) && pwd)" \
 	HIDDIFY_WINRES_SYSO="$$( [ -f ./cmd/launcher/core_windows_amd64.syso ] && printf '%s' "$$(pwd)/cmd/launcher/core_windows_amd64.syso" )" \
 		cargo build -j $(JOBS) --manifest-path ./cmd/launcher/Cargo.toml --release --features gui --target x86_64-pc-windows-gnu && \
-	cp -f ./cmd/launcher/target/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/HiddifyCoreEngine.exe
+	cp -f $(LAUNCHER_TARGET_DIR)/x86_64-pc-windows-gnu/release/hiddify-launcher.exe $(BINDIR)/HiddifyCoreEngine.exe
 
 linux-%:
 	$(MAKE) ARCH=$* build-linux
@@ -241,8 +243,8 @@ build-linux:
 		RUSTFLAGS="$${RUSTFLAGS:-} -C link-arg=-Wl,-soname,$(LIBNAME).so" \
 		cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --lib --target "$$RUST_TARGET" && \
 	mkdir -p ./rust/lib/"$$RUST_LIB_SUB" && \
-	cp -f ./rust/target/"$$RUST_TARGET"/release/libhiddify_core_rs.a ./rust/lib/"$$RUST_LIB_SUB"/libhiddify_core_rs.a && \
-	cp -f ./rust/target/"$$RUST_TARGET"/release/libhiddify_core_rs.so $(BINDIR)/lib/$(LIBNAME).so && \
+	cp -f $(RUST_TARGET_DIR)/"$$RUST_TARGET"/release/libhiddify_core_rs.a ./rust/lib/"$$RUST_LIB_SUB"/libhiddify_core_rs.a && \
+	cp -f $(RUST_TARGET_DIR)/"$$RUST_TARGET"/release/libhiddify_core_rs.so $(BINDIR)/lib/$(LIBNAME).so && \
 	cp -f ./apple/desktop.h $(BINDIR)/desktop.h && \
 	printf '#!/bin/sh\nexec %s %s "$$@"\n' "$${CC:-cc}" "$${CGO_LDFLAGS:-}" > $(BINDIR)/.cc-linker.sh && \
 	chmod +x $(BINDIR)/.cc-linker.sh && \
@@ -250,7 +252,7 @@ build-linux:
 		HIDDIFY_CORE_LIB_DIR="$$(cd $(BINDIR)/lib && pwd)" \
 		cargo build -j $(JOBS) --manifest-path ./cmd/launcher/Cargo.toml --release --target "$$RUST_TARGET" && \
 	rm -f $(BINDIR)/.cc-linker.sh && \
-	cp -f ./cmd/launcher/target/"$$RUST_TARGET"/release/hiddify-launcher $(BINDIR)/$(CLINAME) && \
+	cp -f $(LAUNCHER_TARGET_DIR)/"$$RUST_TARGET"/release/hiddify-launcher $(BINDIR)/$(CLINAME) && \
 	chmod +x $(BINDIR)/$(CLINAME)
 
 # ==============================================================================
@@ -259,7 +261,7 @@ build-linux:
 .PHONY: strip-unwind-tool rust-libs-multi rust-lib-host rust-lib-darwin-amd64 rust-lib-darwin-arm64 rust-lib-darwin-universal rust-lib-ios-device rust-lib-ios rust-lib-ios-full rust-lib-android rust-lib-windows-amd64 cli
 
 $(STRIP_UNWIND_BIN): ./apple/strip_macho_unwind.rs
-	@mkdir -p ./rust/target && \
+	@mkdir -p $(RUST_TARGET_DIR) && \
 	PATH="$$HOME/.cargo/bin:$$PATH" rustc --edition=2021 -O -C codegen-units=1 ./apple/strip_macho_unwind.rs -o $(STRIP_UNWIND_BIN)
 
 strip-unwind-tool: $(STRIP_UNWIND_BIN)
@@ -302,7 +304,7 @@ rust-libs-multi: $(STRIP_UNWIND_BIN)
 			*)                      sub="$$t"; apple=0 ;; \
 		esac; \
 		mkdir -p "./rust/lib/$$sub"; \
-		cp -f "./rust/target/$$t/release/libhiddify_core_rs.a" "./rust/lib/$$sub/libhiddify_core_rs.a" & \
+		cp -f "$(RUST_TARGET_DIR)/$$t/release/libhiddify_core_rs.a" "./rust/lib/$$sub/libhiddify_core_rs.a" & \
 		if [ "$$apple" = "1" ]; then \
 			apple_archives="$$apple_archives ./rust/lib/$$sub/libhiddify_core_rs.a"; \
 		fi; \
@@ -354,7 +356,7 @@ cli:
 	env $(RUST_BUILD_ENV) \
 		MACOSX_DEPLOYMENT_TARGET=11.0 \
 		cargo build -j $(JOBS) --manifest-path ./rust/Cargo.toml --release -p hiddify-core-ffi --bin hiddify-cli --target "$$host_triple" && \
-	cp -f "./rust/target/$$host_triple/release/hiddify-cli" $(BINDIR)/$(CLINAME) && \
+	cp -f "$(RUST_TARGET_DIR)/$$host_triple/release/hiddify-cli" $(BINDIR)/$(CLINAME) && \
 	chmod +x $(BINDIR)/$(CLINAME)
 
 # Print a Makefile variable, e.g. `make -s print-CLI_TAGS` (used by CI).
