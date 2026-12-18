@@ -4,12 +4,16 @@
 //! `chain`, `dns`, `route`, and `keep_top`.
 
 pub mod chain;
+pub mod chain_profile;
 pub mod dns;
 pub mod inbounds;
 pub mod keep_top;
 pub mod options;
 pub mod outbounds;
 pub mod route;
+pub mod tailnet;
+pub mod tls_spoof;
+pub mod tun_options;
 
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
@@ -163,6 +167,9 @@ fn set_experimental(
         if options::measures_jitter(&hopt.default_proxy) {
             monitoring.insert("measure_jitter".to_string(), Value::Bool(true));
         }
+        if let Some(tc) = options::transfer_check_value(&hopt.transfer_check) {
+            monitoring.insert("transfer_check".to_string(), tc);
+        }
         monitoring.insert("urls".to_string(), json!(hopt.connection_test_urls));
         insert_str_nonempty(&mut monitoring, "ipinfo_url", &hopt.ipinfo_url);
         monitoring.insert(
@@ -175,6 +182,14 @@ fn set_experimental(
                 Value::String(format_go_duration_secs(hopt.url_test_interval * 3)),
             );
         }
+        monitoring.insert(
+            "failure_check".to_string(),
+            json!({
+                "failures": 5,
+                "window": "30s",
+                "min_interval": "30s"
+            }),
+        );
         insert_bool_true(
             &mut monitoring,
             "verify_ipv6",
@@ -265,6 +280,7 @@ pub fn build_config(
 
     let mut input: Value = serde_json::from_slice(input_json)
         .map_err(|e| format!("parse input sing-box JSON: {e}"))?;
+    adapted = tailnet::for_tailnet(&adapted, &input);
 
     if !adapted.keep_tags.is_empty() {
         let chosen = keep_top::chosen_proxies(&input, &adapted.keep_tags);
@@ -290,21 +306,34 @@ pub fn build_config(
     set_log(&mut out, &adapted);
     set_certificate(&mut out, &adapted);
 
-    inbounds::append_inbounds(&mut inbounds_vec, &adapted, ctx);
+    let inbound_warnings = inbounds::try_append_inbounds(&mut inbounds_vec, &adapted, ctx)?;
+    warnings.extend(inbound_warnings);
+
+    let static_ips: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let (mut outbounds_vec, endpoints_vec, main_detour, ob_warnings) =
+        outbounds::build_outbounds_with_warnings(&input, &adapted, ctx)?;
+    warnings.extend(ob_warnings);
+
+    let tailnet = tailnet::tailnet_tag(&endpoints_vec).map(str::to_string);
+    let mut dns_val =
+        dns::build_dns_with_tailnet(&adapted, ctx, &static_ips, &main_detour, tailnet.as_deref())?;
+    let route_val = route::build_routing_and_dns_rules_full(
+        &adapted,
+        ctx,
+        &main_detour,
+        &mut dns_val,
+        &mut outbounds_vec,
+        &endpoints_vec,
+        &inbounds_vec,
+        tailnet.as_deref(),
+    )?;
     if !inbounds_vec.is_empty() {
         out.insert("inbounds".to_string(), Value::Array(inbounds_vec));
     }
-
-    let static_ips: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let (outbounds_vec, endpoints_vec, main_detour) =
-        outbounds::build_outbounds(&input, &adapted, ctx)?;
     out.insert("outbounds".to_string(), Value::Array(outbounds_vec));
     if !endpoints_vec.is_empty() {
         out.insert("endpoints".to_string(), Value::Array(endpoints_vec));
     }
-
-    let mut dns_val = dns::build_dns(&adapted, ctx, &static_ips, &main_detour)?;
-    let route_val = route::build_routing_and_dns_rules(&adapted, ctx, &main_detour, &mut dns_val);
     if ipv6_only {
         dns::use_ipv6_resolvers(&mut dns_val);
     }

@@ -8,12 +8,20 @@ use crate::builder::options::{
     CHAIN_STATUS_EXTRA_SECURITY, DEFAULT_DNS_TTL, DNS_DIRECT_TAG, DNS_FAKE_TAG, DNS_LOCAL_TAG,
     DNS_MULTI_DIRECT_TAG, DNS_MULTI_REMOTE_TAG, DNS_REMOTE_NO_WARP_TAG, DNS_REMOTE_TAG,
     DNS_REMOTE_TAG_FALLBACK, DNS_REMOTE_VIA_PROFILE_TAG, DNS_STATIC_TAG, DNS_TRICKS_DIRECT_TAG,
-    OUTBOUND_DIRECT_FRAGMENT_TAG, OUTBOUND_SELECT_TAG, OUTBOUND_WARP_CONFIG_DETOUR,
+    FAKE_IP_RANGES, OUTBOUND_DIRECT_FRAGMENT_TAG, OUTBOUND_SELECT_TAG, OUTBOUND_WARP_CONFIG_DETOUR,
 };
+use crate::builder::route::prefixables;
+use crate::builder::tailnet::tailnet_dns_server;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use url::Url;
+
+pub const REMOTE_VIA_PROFILE_SERVERS: &[(&str, &str)] = &[
+    ("google", "https://8.8.8.8/dns-query"),
+    ("rethinkdns", "https://sky.rethinkdns.com/dns-query"),
+    ("cloudflare", "https://1.1.1.1/dns-query"),
+];
 
 const DNS_GROUP_IGNORE_RANGES: &[&str] = &["10.10.34.0/24", "2001:4188:2:600:10:10:34:0/120"];
 
@@ -27,6 +35,91 @@ const RESOLVER_IPV6: &[(&str, &str)] = &[
     ("94.140.14.14", "2a10:50c0::ad1:ff"),
     ("94.140.15.15", "2a10:50c0::ad2:ff"),
 ];
+
+fn is_non_global_dns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified();
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            is_ula || is_link_local || v6.is_loopback() || v6.is_unspecified()
+        }
+    }
+}
+
+/// Routes connections to every remote DNS server through `detour` ahead of user routing rules.
+/// Mirrors `remoteDNSRouteRule` in `v2/config/dns.go`.
+pub fn remote_dns_route_rule(opt: &HiddifyOptions, detour: &str) -> Option<Value> {
+    let mut addresses = dns_group_addresses(&opt.remote_dns_address);
+    for &(_, addr) in REMOTE_VIA_PROFILE_SERVERS {
+        addresses.push(addr.to_string());
+    }
+    let mut ips: Vec<String> = Vec::new();
+    let mut domains: Vec<String> = Vec::new();
+    for address in addresses {
+        let Ok(u) = Url::parse(&address) else {
+            continue;
+        };
+        let Some(raw_host) = u.host_str() else {
+            continue;
+        };
+        let host = raw_host.trim_matches(|c| c == '[' || c == ']');
+        if host.is_empty() {
+            continue;
+        }
+        let Ok(parsed_ip) = host.parse::<IpAddr>() else {
+            let h = host.to_string();
+            if !domains.contains(&h) {
+                domains.push(h);
+            }
+            continue;
+        };
+        let ip = match parsed_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(parsed_ip),
+            v4 => v4,
+        };
+        if is_non_global_dns_ip(ip) {
+            continue;
+        }
+        let ip_str = ip.to_string();
+        let v6_pair = RESOLVER_IPV6
+            .iter()
+            .find(|&&(v4, _)| v4 == ip_str)
+            .map(|&(_, v6)| v6);
+        if !ips.contains(&ip_str) {
+            ips.push(ip_str);
+        }
+        if let Some(v6) = v6_pair {
+            let v6_s = v6.to_string();
+            if !ips.contains(&v6_s) {
+                ips.push(v6_s);
+            }
+        }
+    }
+    if ips.is_empty() && domains.is_empty() {
+        return None;
+    }
+    let mut rule = Map::new();
+    let cidrs = prefixables(&ips);
+    if !cidrs.is_empty() {
+        rule.insert("ip_cidr".to_string(), json!(cidrs));
+    }
+    if !domains.is_empty() {
+        rule.insert("domain".to_string(), json!(domains));
+    }
+    rule.insert("action".to_string(), Value::String("route".to_string()));
+    rule.insert("outbound".to_string(), Value::String(detour.to_string()));
+    Some(Value::Object(rule))
+}
 
 pub fn get_dns_address(d: &str) -> String {
     if d == "local" {
@@ -305,8 +398,7 @@ pub fn get_dns_server_options(
             let mut tls = Map::new();
             tls.insert("enabled".to_string(), Value::Bool(true));
             if let Some(idx) = dnsurl.rfind("#fragment=") {
-                tls.insert("fragment".to_string(), Value::Bool(true));
-                tls.insert("record_fragment".to_string(), Value::Bool(true));
+                tls.insert("fragment".to_string(), Value::String("record".to_string()));
                 let data = &dnsurl[idx + "#fragment=".len()..];
                 if let Ok(delay) = data.parse::<i64>() {
                     if delay >= 0 {
@@ -402,6 +494,17 @@ pub fn build_dns(
     static_ips: &BTreeMap<String, Vec<String>>,
     main_detour: &str,
 ) -> Result<Value, String> {
+    build_dns_with_tailnet(opt, ctx, static_ips, main_detour, None)
+}
+
+/// Variant of [`build_dns`] that appends a Tailscale MagicDNS server when `tailnet_tag` is set.
+pub fn build_dns_with_tailnet(
+    opt: &HiddifyOptions,
+    ctx: &BuildContext,
+    static_ips: &BTreeMap<String, Vec<String>>,
+    main_detour: &str,
+    tailnet_tag: Option<&str>,
+) -> Result<Value, String> {
     let remote_addr = get_dns_address(&opt.remote_dns_address);
     let fallback_addr = if remote_addr == "https://8.8.8.8/dns-query" {
         "https://1.0.0.1/dns-query"
@@ -456,11 +559,7 @@ pub fn build_dns(
     )?;
 
     if opt.chain_status == CHAIN_STATUS_EXTRA_SECURITY {
-        for (name, addr) in [
-            ("google", "https://8.8.8.8/dns-query"),
-            ("rethinkdns", "https://sky.rethinkdns.com/dns-query"),
-            ("cloudflare", "https://1.1.1.1/dns-query"),
-        ] {
+        for &(name, addr) in REMOTE_VIA_PROFILE_SERVERS {
             let ftag = format!("{DNS_REMOTE_VIA_PROFILE_TAG}-{name}");
             let srv = get_dns_server_options(&ftag, addr, DNS_DIRECT_TAG, OUTBOUND_SELECT_TAG)?;
             remote_members.push(srv);
@@ -503,12 +602,15 @@ pub fn build_dns(
         servers.push(json!({
             "type": "fakeip",
             "tag": DNS_FAKE_TAG,
-            "inet4_range": "198.18.0.0/15",
-            "inet6_range": "fc00::/18"
+            "inet4_range": FAKE_IP_RANGES[0],
+            "inet6_range": FAKE_IP_RANGES[1]
         }));
     }
     servers.extend(remote_members);
     servers.extend(direct_members);
+    if let Some(tag) = tailnet_tag {
+        servers.push(tailnet_dns_server(tag));
+    }
 
     let mut dns = Map::new();
     dns.insert("servers".to_string(), Value::Array(servers));

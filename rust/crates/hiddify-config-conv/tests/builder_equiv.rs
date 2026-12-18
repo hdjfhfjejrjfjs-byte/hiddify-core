@@ -1,16 +1,21 @@
 use hiddify_config_conv::builder::inbounds::{drop_auto_redirect, system_proxy_op};
 use hiddify_config_conv::builder::keep_top::{
-    apply_keep_top, chosen_proxies, keep_only_proxies, lazy_proxy_tags, user_proxy_tags,
+    apply_keep_top, chosen_proxies, keep_only_proxies, keep_top_first_found_count, lazy_proxy_tags,
+    user_proxy_tags,
 };
 use hiddify_config_conv::builder::options::{
     BuildContext, ChainWarpAwgOptions, ChainWarpMasqueOptions, DomainStrategy, HiddifyOptions,
-    CHAIN_MODE_PSIPHON, CHAIN_MODE_SELECTABLE, CHAIN_MODE_WARP, CHAIN_MODE_WARP_AUTO,
-    CHAIN_STATUS_EXTRA_SECURITY, CHAIN_STATUS_UNBLOCKER, DNS_MULTI_DIRECT_TAG,
-    DNS_MULTI_REMOTE_TAG, ERR_PREFIX_ROUTER_NEEDS_ROOT, ERR_PREFIX_ROUTER_UNSUPPORTED,
-    KEEP_TOP_ANSWERING, OUTBOUND_SELECT_TAG,
+    TransferCheckOptions, CHAIN_MODE_PROFILE, CHAIN_MODE_PSIPHON, CHAIN_MODE_SELECTABLE,
+    CHAIN_MODE_WARP, CHAIN_MODE_WARP_AUTO, CHAIN_STATUS_EXTRA_SECURITY, CHAIN_STATUS_UNBLOCKER,
+    DEFAULT_TRANSFER_CHECK_ENDPOINT, DNS_MULTI_DIRECT_TAG, DNS_MULTI_REMOTE_TAG, DNS_TAILNET_TAG,
+    DNS_TRICKS_DIRECT_TAG, ERR_PREFIX_ROUTER_NEEDS_ROOT, ERR_PREFIX_ROUTER_UNSUPPORTED,
+    INBOUND_APP_TAG, KEEP_TOP_ANSWERING, OUTBOUND_DIRECT_TAG, OUTBOUND_SELECT_TAG,
 };
 use hiddify_config_conv::builder::outbounds::proxy_details_from_doc;
+use hiddify_config_conv::builder::route::is_rule_group_tag;
 use hiddify_config_conv::builder::{build_config, default_clash_api_secret};
+use hiddify_config_conv::stable_tags::proxy_items;
+use hiddify_config_conv::xray::xray_json_to_share_links;
 use serde_json::{json, Value};
 
 fn base_ctx() -> BuildContext {
@@ -23,6 +28,7 @@ fn base_ctx() -> BuildContext {
         system_tls_engine: String::new(),
         clash_api_secret: Some("test-secret-0001".to_string()),
         skip_dns_block_check: true,
+        ..BuildContext::default()
     }
 }
 
@@ -434,4 +440,564 @@ fn dns_cache_uses_optimistic_refresh_and_platform_capacity() {
     assert_eq!(doc_ios["dns"]["cache_capacity"], 1024);
     assert_eq!(doc_ios["dns"]["optimistic"]["enabled"], true);
     assert_eq!(doc_ios["experimental"]["cache_file"]["store_dns"], true);
+}
+
+#[test]
+fn unblocker_keeps_direct_off_hop_and_retargets_direct_detour() {
+    let input = json!({
+        "outbounds": [
+            {"type": "direct", "tag": "frag-direct §hide§", "tls_fragment": {"enabled": true}},
+            {"type": "direct", "tag": "serverless"},
+            {"type": "vless", "tag": "via-direct", "detour": "frag-direct §hide§", "server": "a.example.com", "server_port": 443, "uuid": "u"},
+            {"type": "vless", "tag": "via-proxy", "detour": "via-direct", "server": "b.example.com", "server_port": 443, "uuid": "u"}
+        ]
+    });
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.chain_status = CHAIN_STATUS_UNBLOCKER.to_string();
+    opt.unblocker.mode = CHAIN_MODE_WARP.to_string();
+
+    let built = build_config(&input.to_string().into_bytes(), &opt, &base_ctx()).unwrap();
+    let doc: Value = serde_json::from_str(&built.config_json).unwrap();
+    let obs = doc["outbounds"].as_array().unwrap();
+    let find = |tag: &str| obs.iter().find(|o| o["tag"] == tag).unwrap();
+
+    assert!(find("serverless").get("detour").is_none());
+    assert!(find("frag-direct §hide§").get("detour").is_none());
+    assert!(find("via-direct")["detour"]
+        .as_str()
+        .unwrap()
+        .contains("Unblocker"));
+    assert_eq!(find("via-proxy")["detour"], "via-direct");
+}
+
+#[test]
+fn remote_dns_route_rule_precedes_user_rules_and_skips_private() {
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.remote_dns_address = "https://192.168.1.1/dns-query".to_string();
+    opt.route_rule = Some(json!({
+        "rules": [{
+            "enabled": true,
+            "outbound": "direct",
+            "ip_cidr": ["8.8.8.8/32"]
+        }]
+    }));
+    let built = build_config(&one_proxy_json(), &opt, &base_ctx()).unwrap();
+    let doc: Value = serde_json::from_str(&built.config_json).unwrap();
+    let rules = doc["route"]["rules"].as_array().unwrap();
+
+    let dns_rule_pos = rules
+        .iter()
+        .position(|r| {
+            r["action"] == "route"
+                && r["outbound"] == OUTBOUND_SELECT_TAG
+                && r.get("ip_cidr")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|v| v == "8.8.8.8/32"))
+        })
+        .expect("remote DNS route rule present");
+    let user_pos = rules
+        .iter()
+        .position(|r| r["outbound"] == OUTBOUND_DIRECT_TAG && r["ip_cidr"] == json!(["8.8.8.8/32"]))
+        .expect("user direct rule present");
+    assert!(dns_rule_pos < user_pos);
+
+    let cidrs = rules[dns_rule_pos]["ip_cidr"].as_array().unwrap();
+    assert!(!cidrs.iter().any(|v| v == "192.168.1.1/32"));
+    assert!(cidrs.iter().any(|v| v == "1.1.1.1/32"));
+    assert!(cidrs.iter().any(|v| v == "2001:4860:4860::8888/128"));
+    let domains = rules[dns_rule_pos]["domain"].as_array().unwrap();
+    assert!(domains.iter().any(|v| v == "sky.rethinkdns.com"));
+}
+
+#[test]
+fn unowned_tun_block_and_bypass_rules() {
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.enable_tun = true;
+    opt.unowned_tun = "block".to_string();
+    let doc: Value = serde_json::from_str(
+        &build_config(&one_proxy_json(), &opt, &base_ctx())
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+    let rules = doc["route"]["rules"].as_array().unwrap();
+    let block = rules
+        .iter()
+        .find(|r| r["type"] == "logical" && r["action"] == "reject")
+        .expect("unowned block rule");
+    assert_eq!(block["mode"], "and");
+    assert_eq!(block["no_drop"], true);
+    assert_eq!(block["rules"][1]["package_name_regex"], json!(["^"]));
+    assert_eq!(block["rules"][1]["invert"], true);
+
+    opt.unowned_tun = "bypass".to_string();
+    let doc2: Value = serde_json::from_str(
+        &build_config(&one_proxy_json(), &opt, &base_ctx())
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+    assert!(doc2["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["type"] == "logical" && r["outbound"] == OUTBOUND_DIRECT_TAG));
+}
+
+#[test]
+fn proxy_filter_groups_single_match_and_keep_top_groups() {
+    let input = json!({
+        "outbounds": [
+            {"type": "vless", "tag": "Germany 1", "server": "1.1.1.1", "server_port": 443, "uuid": "u"},
+            {"type": "vless", "tag": "Germany 2 § 2", "server": "1.1.1.2", "server_port": 443, "uuid": "u"},
+            {"type": "vless", "tag": "Japan 1", "server": "1.1.1.3", "server_port": 443, "uuid": "u"},
+            {"type": "vless", "tag": "US 1", "server": "1.1.1.4", "server_port": 443, "uuid": "u"}
+        ]
+    });
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.ipv6_mode = DomainStrategy::PreferIPv4;
+    opt.keep_top = 2;
+    opt.keep_top_first_found = true;
+    opt.route_rule = Some(json!({
+        "rules": [
+            {"enabled": true, "outbound": "proxy", "domain": ["de.example"], "proxy_filter": "germany"},
+            {"enabled": true, "outbound": "proxy", "domain": ["de2.example"], "proxy_filter": "germany"},
+            {"enabled": true, "outbound": "proxy", "domain": ["jp.example"], "proxy_filter": "japan"},
+            {"enabled": true, "outbound": "proxy", "domain": ["bad.example"], "proxy_filter": "[invalid"}
+        ]
+    }));
+
+    let doc: Value = serde_json::from_str(
+        &build_config(&input.to_string().into_bytes(), &opt, &base_ctx())
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+    let rules = doc["route"]["rules"].as_array().unwrap();
+    let de1_out = rules
+        .iter()
+        .find(|r| r["domain"] == json!(["de.example"]))
+        .unwrap()["outbound"]
+        .as_str()
+        .unwrap();
+    let de2_out = rules
+        .iter()
+        .find(|r| r["domain"] == json!(["de2.example"]))
+        .unwrap()["outbound"]
+        .as_str()
+        .unwrap();
+    assert!(is_rule_group_tag(de1_out));
+    assert_eq!(de1_out, de2_out);
+
+    let jp_out = rules
+        .iter()
+        .find(|r| r["domain"] == json!(["jp.example"]))
+        .unwrap()["outbound"]
+        .as_str()
+        .unwrap();
+    assert_eq!(jp_out, "Japan 1");
+
+    let bad_out = rules
+        .iter()
+        .find(|r| r["domain"] == json!(["bad.example"]))
+        .unwrap()["outbound"]
+        .as_str()
+        .unwrap();
+    assert_eq!(bad_out, OUTBOUND_SELECT_TAG);
+
+    // IPv6 reject rules emitted for both main detour, rule group, and single-match proxy
+    assert!(rules
+        .iter()
+        .any(|r| r["ip_version"] == 6 && r["ipv6_unavailable_via"] == de1_out));
+    assert!(rules
+        .iter()
+        .any(|r| r["ip_version"] == 6 && r["ipv6_unavailable_via"] == "Japan 1"));
+
+    // keep_top first_found, first_found_count, and rule groups
+    let kt = &doc["experimental"]["monitoring"]["keep_top"];
+    assert_eq!(kt["first_found"], true);
+    assert_eq!(kt["first_found_count"], keep_top_first_found_count(2));
+    assert_eq!(keep_top_first_found_count(1), 4);
+    assert_eq!(keep_top_first_found_count(5), 20);
+    assert_eq!(keep_top_first_found_count(30), 60);
+    assert_eq!(keep_top_first_found_count(0), 0);
+    let groups = kt["groups"].as_array().unwrap();
+    assert!(groups
+        .iter()
+        .any(|g| g["count"] == 2 && g["outbounds"] == json!(["Germany 1", "Germany 2 § 2"])));
+    assert!(groups
+        .iter()
+        .any(|g| g["count"] == 1 && g["outbounds"] == json!(["Japan 1"])));
+}
+
+#[test]
+fn tls_spoof_privilege_fake_ttl_and_dns_fragment_record() {
+    let input = json!({
+        "outbounds": [{
+            "type": "vless",
+            "tag": "p1",
+            "server": "real.example.com",
+            "server_port": 443,
+            "uuid": "u",
+            "tls": {"enabled": true, "server_name": "real.example.com"}
+        }]
+    });
+    let bytes = input.to_string().into_bytes();
+
+    // Unprivileged linux cannot run wrong-sequence -> stripped + warning
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.tls_tricks.spoof_sni = "allowed.example.com".to_string();
+    opt.tls_tricks.spoof_method = "wrong-sequence".to_string();
+    opt.tls_tricks.spoof_ttl = 5;
+    let mut linux = base_ctx();
+    linux.os = "linux".to_string();
+    linux.is_admin = false;
+    let res = build_config(&bytes, &opt, &linux).unwrap();
+    assert!(res.warnings.iter().any(|w| w.contains("SNI spoof is off")));
+    let doc: Value = serde_json::from_str(&res.config_json).unwrap();
+    let p1 = doc["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "p1")
+        .unwrap();
+    assert!(p1["tls"].get("spoof").is_none());
+
+    // fake-ttl works rootless on Linux and Android with valid TTL
+    opt.tls_tricks.spoof_method = "fake-ttl".to_string();
+    opt.tls_tricks.spoof_ttl = 7;
+    let res2 = build_config(&bytes, &opt, &linux).unwrap();
+    assert!(res2.warnings.is_empty());
+    let doc2: Value = serde_json::from_str(&res2.config_json).unwrap();
+    let p1_2 = doc2["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "p1")
+        .unwrap();
+    assert_eq!(p1_2["tls"]["spoof"], "allowed.example.com");
+    assert_eq!(p1_2["tls"]["spoof_method"], "fake-ttl");
+    assert_eq!(p1_2["tls"]["spoof_ttl"], 7);
+
+    // DNS #fragment= emits fragment: "record" without record_fragment
+    let trick = doc2["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tag"] == DNS_TRICKS_DIRECT_TAG)
+        .unwrap();
+    assert_eq!(trick["tls"]["fragment"], "record");
+    assert!(trick["tls"].get("record_fragment").is_none());
+
+    // fake-ttl is unsupported on darwin
+    let res3 = build_config(&bytes, &opt, &base_ctx()).unwrap();
+    assert!(res3
+        .warnings
+        .iter()
+        .any(|w| w.contains("cannot be sent on this system")));
+}
+
+#[test]
+fn tailnet_route_exclude_app_port_and_no_ipv6_tun() {
+    let input = json!({
+        "outbounds": [
+            {"type": "vless", "tag": "n1", "server": "1.1.1.1", "server_port": 443, "uuid": "u"}
+        ],
+        "endpoints": [
+            {"type": "tailscale", "tag": "ts-net", "auth_key": "k"}
+        ]
+    });
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.enable_tun = true;
+    opt.tun_exclude_virtual_networks = true;
+    opt.route_exclude_address = vec!["100.64.0.0/10".into(), "198.51.100.0/24".into()];
+    opt.app_proxy_port = 12345;
+    opt.app_proxy_secret = "appsec".to_string();
+    opt.find_process = true;
+
+    let mut ctx = base_ctx();
+    ctx.ipv6_supported = false;
+    ctx.host_has_ipv6 = false;
+
+    let doc: Value = serde_json::from_str(
+        &build_config(&input.to_string().into_bytes(), &opt, &ctx)
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+
+    // Tailscale endpoint without exit_node is not selectable
+    let select = doc["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == OUTBOUND_SELECT_TAG)
+        .unwrap();
+    assert_eq!(select["outbounds"], json!(["n1"]));
+
+    // Tailnet DNS server + first DNS rule + route rule
+    assert!(doc["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["tag"] == DNS_TAILNET_TAG && s["type"] == "tailscale" && s["endpoint"] == "ts-net"));
+    assert_eq!(doc["dns"]["rules"][0]["server"], DNS_TAILNET_TAG);
+    assert_eq!(doc["dns"]["rules"][0]["domain_suffix"], json!(["ts.net"]));
+    assert!(doc["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["outbound"] == "ts-net" && r["domain_suffix"] == json!(["ts.net"])));
+    assert_eq!(doc["route"]["find_process"], true);
+
+    // TUN drops tailnet prefix (kept inside TUN), keeps 198.51.100.0/24, drops IPv6 address
+    let inbounds = doc["inbounds"].as_array().unwrap();
+    let tun = inbounds.iter().find(|i| i["type"] == "tun").unwrap();
+    assert_eq!(tun["address"], json!(["172.19.0.1/28"]));
+    assert_eq!(tun["route_exclude_address"], json!(["198.51.100.0/24"]));
+
+    // Private app-in port on IPv4 loopback
+    let app_in = inbounds.iter().find(|i| i["tag"] == INBOUND_APP_TAG).unwrap();
+    assert_eq!(app_in["listen"], "127.0.0.1");
+    assert_eq!(app_in["listen_port"], 12345);
+    assert_eq!(app_in["users"][0]["password"], "appsec");
+
+    // Tailscale-only profile without exit_node fails with explicit error
+    let ts_only = json!({
+        "endpoints": [{"type": "tailscale", "tag": "ts-net"}]
+    });
+    let err = build_config(&ts_only.to_string().into_bytes(), &opt, &ctx).unwrap_err();
+    assert!(err.contains("exit_node"));
+}
+
+#[test]
+fn route_exclude_rejects_zero_prefix_and_lan_sharing_guard_prepends() {
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.enable_tun = true;
+    opt.route_exclude_address = vec!["0.0.0.0/0".into()];
+    assert!(build_config(&one_proxy_json(), &opt, &base_ctx()).is_err());
+
+    let mut opt2 = HiddifyOptions::default_hiddify_options();
+    opt2.allow_connection_from_lan = true;
+    opt2.lan_sharing_allowed_ips = vec!["192.168.1.50".into()];
+    opt2.lan_sharing_trusted_wifi = vec!["HomeWiFi".into()];
+    opt2.lan_sharing_trust_wired = true;
+    opt2.transfer_check = TransferCheckOptions {
+        enable: true,
+        upload_bytes: 65536,
+        download_bytes: 0,
+        endpoints: vec!["not-a-url".into()],
+    };
+    let doc: Value = serde_json::from_str(
+        &build_config(&one_proxy_json(), &opt2, &base_ctx())
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+    let rules = doc["route"]["rules"].as_array().unwrap();
+    assert_eq!(rules[0]["type"], "logical");
+    assert_eq!(rules[0]["action"], "reject");
+    assert_eq!(
+        rules[0]["rules"][1]["source_ip_cidr"],
+        json!(["192.168.1.50/32", "127.0.0.0/8", "::1/128"])
+    );
+    assert_eq!(rules[1]["rules"][1]["wifi_ssid"], json!(["HomeWiFi", ""]));
+
+    let mon = &doc["experimental"]["monitoring"];
+    assert_eq!(
+        mon["transfer_check"]["endpoints"],
+        json!([DEFAULT_TRANSFER_CHECK_ENDPOINT])
+    );
+    assert_eq!(mon["transfer_check"]["upload_bytes"], 65536);
+    assert!(mon["transfer_check"].get("download_bytes").is_none());
+    assert_eq!(mon["transfer_check"]["candidates"], 4);
+    assert_eq!(mon["transfer_check"]["timeout"], "10s");
+    assert_eq!(
+        mon["failure_check"],
+        json!({"failures": 5, "window": "30s", "min_interval": "30s"})
+    );
+}
+
+#[test]
+fn chain_profile_hop_and_psiphon_mode_and_stable_tags_handshake_detour() {
+    let hop_profile = json!({
+        "outbounds": [
+            {"type": "vless", "tag": "exit-a", "server": "9.9.9.1", "server_port": 443, "uuid": "u"},
+            {"type": "vless", "tag": "exit-b", "detour": "exit-a", "server": "9.9.9.2", "server_port": 443, "uuid": "u"},
+            {"type": "psiphon", "tag": "skip-me"},
+            {"type": "direct", "tag": "direct"}
+        ]
+    });
+    let mut opt = HiddifyOptions::default_hiddify_options();
+    opt.chain_status = CHAIN_STATUS_EXTRA_SECURITY.to_string();
+    opt.extra_security.mode = CHAIN_MODE_PROFILE.to_string();
+    opt.extra_security.profile.content = hop_profile.to_string();
+    let doc: Value = serde_json::from_str(
+        &build_config(&one_proxy_json(), &opt, &base_ctx())
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+    let obs = doc["outbounds"].as_array().unwrap();
+    assert!(!obs.iter().any(|o| o["type"] == "psiphon"));
+    let exit_a = obs
+        .iter()
+        .find(|o| o["tag"] == "🔒 Extra Security · Profile · exit-a")
+        .unwrap();
+    let exit_b = obs
+        .iter()
+        .find(|o| o["tag"] == "🔒 Extra Security · Profile · exit-b")
+        .unwrap();
+    assert_eq!(exit_a["detour"], OUTBOUND_SELECT_TAG);
+    assert_eq!(exit_b["detour"], "🔒 Extra Security · Profile · exit-a");
+
+    // Psiphon unblocker mode + conduit + OSL + beast mode + uppercase region check
+    let mut opt_p = HiddifyOptions::default_hiddify_options();
+    opt_p.chain_status = CHAIN_STATUS_UNBLOCKER.to_string();
+    opt_p.unblocker.mode = CHAIN_MODE_PSIPHON.to_string();
+    opt_p.unblocker.psiphon.region = " de ".to_string();
+    opt_p.unblocker.psiphon.protocol_mode = "inproxy".to_string();
+    opt_p.unblocker.psiphon.conduit_pairing_id = "cid-1".to_string();
+    opt_p.unblocker.psiphon.osl_root_url = "https://osl.example".to_string();
+    opt_p.unblocker.psiphon.beast_mode = true;
+    let doc_p: Value = serde_json::from_str(
+        &build_config(&one_proxy_json(), &opt_p, &base_ctx())
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+    let psi = doc_p["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["type"] == "psiphon")
+        .unwrap();
+    assert_eq!(psi["egress_region"], "DE");
+    assert_eq!(psi["protocol_mode"], "inproxy");
+    assert_eq!(psi["inproxy_personal_compartment_id"], "cid-1");
+    assert_eq!(psi["obfuscated_server_list_root_url"], "https://osl.example");
+    assert_eq!(psi["scanner"]["search_timeout"], "-1s");
+
+    // stable_tags ignores handshake_detour (top-level and nested in warp.masque)
+    let tree1 = json!({
+        "outbounds": [{"type": "masque", "tag": "m1", "handshake_detour": "h1"}],
+        "endpoints": [{"type": "warp", "tag": "w1", "masque": {"enabled": true, "handshake_detour": "h1"}}]
+    });
+    let tree2 = json!({
+        "outbounds": [{"type": "masque", "tag": "m1", "handshake_detour": "h2"}],
+        "endpoints": [{"type": "warp", "tag": "w1", "masque": {"enabled": true, "handshake_detour": "h2"}}]
+    });
+    assert_eq!(
+        proxy_items(tree1.as_object().unwrap()),
+        proxy_items(tree2.as_object().unwrap())
+    );
+}
+
+#[test]
+fn xray_remarks_naming_and_serverless_masked_direct() {
+    let sub = json!([
+        {
+            "remarks": "Automatic",
+            "routing": {"balancers": [{"tag": "b"}]},
+            "outbounds": [{
+                "protocol": "vless",
+                "tag": "proxy",
+                "settings": {"vnext": [{"address": "x.example.com", "port": 443, "users": [{"id": "12345678-abcd-abcd-abcd-123456789abc", "encryption": "none"}]}]}
+            }]
+        },
+        {
+            "remarks": "Frankfurt 01",
+            "outbounds": [{
+                "protocol": "vless",
+                "tag": "proxy",
+                "settings": {"vnext": [{"address": "x.example.com", "port": 443, "users": [{"id": "12345678-abcd-abcd-abcd-123456789abc", "encryption": "none"}]}]}
+            }]
+        }
+    ]);
+    let (links, ok) = xray_json_to_share_links(&sub.to_string());
+    assert!(ok);
+    let lines: Vec<&str> = links.lines().collect();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].ends_with("#Frankfurt%2001"));
+
+    let serverless = json!({
+        "remarks": "Serverless IR",
+        "outbounds": [
+            {
+                "protocol": "freedom",
+                "tag": "try-direct",
+                "streamSettings": {
+                    "sockopt": {
+                        "fallback": {"noResponseFallbackDialerProxy": "masked"}
+                    }
+                }
+            },
+            {
+                "protocol": "freedom",
+                "tag": "masked",
+                "streamSettings": {
+                    "finalmask": {
+                        "tcp": [{"type": "fragment", "settings": {"packets": "tlshello"}}],
+                        "udp": [{"type": "noise"}]
+                    },
+                    "sockopt": {"dialMode": "oob.0"}
+                }
+            },
+            {"protocol": "blackhole", "tag": "block"}
+        ],
+        "routing": {
+            "rules": [
+                {"network": "tcp", "port": "443", "outboundTag": "try-direct"}
+            ]
+        }
+    });
+    let (sl_links, sl_ok) = xray_json_to_share_links(&serverless.to_string());
+    assert!(sl_ok);
+    assert!(sl_links.starts_with("direct://?fm="));
+    assert!(sl_links.contains("dialMode=oob.0"));
+    assert!(sl_links.ends_with("#Serverless%20IR"));
+
+    // Plain direct config with no mask is NOT treated as serverless
+    let plain = json!({
+        "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+    });
+    let (p_links, p_ok) = xray_json_to_share_links(&plain.to_string());
+    assert!(!p_ok);
+    assert!(p_links.is_empty());
+
+    // First-visible Psiphon + MASQUE handshake_detour redirection
+    let psi_input = json!({
+        "outbounds": [
+            {"type": "psiphon", "tag": "helper §hide§"},
+            {"type": "psiphon", "tag": "visible-psi"},
+            {"type": "masque", "tag": "m1", "handshake_detour": "helper §hide§"}
+        ],
+        "endpoints": [
+            {"type": "sstp-client", "tag": "sstp-1"}
+        ]
+    });
+    assert!(lazy_proxy_tags(&psi_input).contains(&"sstp-1".to_string()));
+    let psi_doc: Value = serde_json::from_str(
+        &build_config(&psi_input.to_string().into_bytes(), &HiddifyOptions::default_hiddify_options(), &base_ctx())
+            .unwrap()
+            .config_json,
+    )
+    .unwrap();
+    let m1 = psi_doc["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "m1")
+        .unwrap();
+    assert_eq!(m1["handshake_detour"], "visible-psi");
+    assert!(psi_doc["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["tag"] == "visible-psi"));
+    assert!(!psi_doc["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["tag"] == "helper §hide§"));
 }

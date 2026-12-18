@@ -4,7 +4,7 @@
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use url::Url;
 
@@ -16,6 +16,25 @@ const XRAY_SHARE_PROTOCOLS: &[&str] = &[
     "socks",
     "hysteria",
 ];
+
+const XRAY_SERVERLESS_PROTOCOLS: &[&str] = &[
+    "freedom",
+    "direct",
+    "blackhole",
+    "block",
+    "dns",
+    "loopback",
+];
+
+fn is_generic_xray_tag(tag: &str) -> bool {
+    if tag == "proxy" {
+        return true;
+    }
+    match tag.strip_prefix("proxy-") {
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
 
 const SHARE_SCHEMES: &[&str] = &[
     "vless://",
@@ -45,14 +64,20 @@ pub fn xray_json_value_to_share_links(parsed: &Value) -> (String, bool) {
         _ => return (String::new(), false),
     };
 
-    let mut links = Vec::new();
-    let mut seen = HashSet::new();
+    struct Candidate {
+        link: String,
+        title: String,
+        generic: bool,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut named: HashSet<String> = HashSet::new();
     let mut is_xray = false;
 
     for config in configs {
         let Some(outbounds) = config.get("outbounds").and_then(|v| v.as_array()) else {
             continue;
         };
+        let mut proxies: Vec<&Map<String, Value>> = Vec::new();
         for item in outbounds {
             let Some(outbound) = item.as_object() else {
                 continue;
@@ -70,18 +95,316 @@ pub fn xray_json_value_to_share_links(parsed: &Value) -> (String, bool) {
                 continue;
             }
             is_xray = true;
-            if !XRAY_SHARE_PROTOCOLS.contains(&protocol) {
+            if XRAY_SHARE_PROTOCOLS.contains(&protocol) {
+                proxies.push(outbound);
+            }
+        }
+        if proxies.is_empty() {
+            let link = xray_serverless_link(config);
+            if !link.is_empty() {
+                let title = val_str(config, "remarks").trim().to_string();
+                if !title.is_empty() {
+                    let conn = link.split_once('#').map_or(link.as_str(), |(c, _)| c);
+                    named.insert(conn.to_string());
+                }
+                candidates.push(Candidate {
+                    link,
+                    title,
+                    generic: false,
+                });
+            }
+        }
+        let single_named = proxies.len() == 1 && !xray_aggregate_config(config);
+        for outbound in proxies {
+            let link = xray_outbound_share_link(outbound);
+            if link.is_empty() {
                 continue;
             }
-            let link = xray_outbound_share_link(outbound);
-            if !link.is_empty() && seen.insert(link.clone()) {
-                links.push(link);
+            let tag = val_str(outbound, "tag");
+            let generic = is_generic_xray_tag(tag);
+            let title = if single_named {
+                val_str(config, "remarks").trim().to_string()
+            } else {
+                String::new()
+            };
+            if !title.is_empty() {
+                let conn = link.split_once('#').map_or(link.as_str(), |(c, _)| c);
+                named.insert(conn.to_string());
             }
+            candidates.push(Candidate {
+                link,
+                title,
+                generic,
+            });
+        }
+    }
+
+    let mut links = Vec::new();
+    let mut seen = HashSet::new();
+    for item in candidates {
+        let connection = item
+            .link
+            .split_once('#')
+            .map_or(item.link.as_str(), |(c, _)| c);
+        if item.title.is_empty() && item.generic && named.contains(connection) {
+            continue;
+        }
+        let mut link = if !item.title.is_empty() {
+            format!("{connection}#{}", encode_fragment_go(&item.title))
+        } else {
+            item.link
+        };
+        if link.starts_with("vmess://") {
+            link = vmess_uri_to_v2rayn(&link);
+        }
+        if !link.is_empty() && seen.insert(link.clone()) {
+            links.push(link);
         }
     }
 
     let ok = is_xray && !links.is_empty();
     (links.join("\n"), ok)
+}
+
+fn xray_serverless_link(config: &Map<String, Value>) -> String {
+    let mut direct: HashMap<&str, &Map<String, Value>> = HashMap::new();
+    let mut first: Option<&Map<String, Value>> = None;
+    let Some(outbounds) = config.get("outbounds").and_then(Value::as_array) else {
+        return String::new();
+    };
+    for (i, item) in outbounds.iter().enumerate() {
+        let Some(outbound) = item.as_object() else {
+            return String::new();
+        };
+        let protocol = val_str(outbound, "protocol");
+        if !XRAY_SERVERLESS_PROTOCOLS.contains(&protocol) {
+            return String::new();
+        }
+        if protocol != "freedom" && protocol != "direct" {
+            continue;
+        }
+        if i == 0 {
+            first = Some(outbound);
+        }
+        let tag = val_str(outbound, "tag");
+        if !tag.is_empty() {
+            direct.insert(tag, outbound);
+        }
+    }
+    let mut tcp_outbound = first;
+    if let Some(tag) = xray_routed_tag(config, "tcp", "tls", &direct) {
+        tcp_outbound = direct.get(tag).copied();
+    }
+    if let Some(ob) = tcp_outbound {
+        tcp_outbound = Some(xray_follow_fallback(&direct, ob));
+    }
+    let mut udp_outbound = tcp_outbound;
+    if let Some(tag) = xray_routed_tag(config, "udp", "quic", &direct) {
+        if let Some(&ob) = direct.get(tag) {
+            udp_outbound = Some(xray_follow_fallback(&direct, ob));
+        }
+    }
+    let mut final_mask = Map::new();
+    if let Some(masks) = tcp_outbound
+        .and_then(xray_finalmask)
+        .and_then(|fm| fm.get("tcp"))
+        .filter(|v| !v.is_null())
+    {
+        final_mask.insert("tcp".to_string(), masks.clone());
+    }
+    if let Some(masks) = udp_outbound
+        .and_then(xray_finalmask)
+        .and_then(|fm| fm.get("udp"))
+        .filter(|v| !v.is_null())
+    {
+        final_mask.insert("udp".to_string(), masks.clone());
+    }
+    let mut link = "direct://".to_string();
+    if !final_mask.is_empty() {
+        let Ok(content) = serde_json::to_string(&Value::Object(final_mask)) else {
+            return String::new();
+        };
+        link = with_query(&link, "fm", &content);
+    }
+    if let Some(ob) = tcp_outbound {
+        link = with_dial_mode(&link, ob);
+    }
+    if link == "direct://" {
+        return String::new();
+    }
+    if let Some(name) = tcp_outbound
+        .map(|ob| val_str(ob, "tag"))
+        .filter(|s| !s.is_empty())
+    {
+        link.push('#');
+        link.push_str(&encode_fragment_go(name));
+    }
+    link
+}
+
+fn xray_routed_tag<'a>(
+    config: &'a Map<String, Value>,
+    network: &str,
+    protocol: &str,
+    direct: &HashMap<&str, &'a Map<String, Value>>,
+) -> Option<&'a str> {
+    let rules = config
+        .get("routing")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("rules"))
+        .and_then(Value::as_array)?;
+    for item in rules {
+        let Some(rule) = item.as_object() else {
+            continue;
+        };
+        let tag = val_str(rule, "outboundTag");
+        if !direct.contains_key(tag) {
+            continue;
+        }
+        let specific = [
+            "domain",
+            "domains",
+            "inboundTag",
+            "source",
+            "sourceIP",
+            "sourcePort",
+            "localIP",
+            "localPort",
+            "user",
+            "attrs",
+            "process",
+            "vlessRoute",
+        ]
+        .iter()
+        .any(|key| rule.get(*key).is_some_and(|v| !v.is_null()));
+        if specific {
+            continue;
+        }
+        if let Some(value) = rule.get("network") {
+            if !xray_any_or_has(&xray_strings(value), network) {
+                continue;
+            }
+        }
+        if let Some(value) = rule.get("protocol") {
+            if !xray_list_has(&xray_strings(value), protocol) {
+                continue;
+            }
+        }
+        if let Some(value) = rule.get("ip") {
+            let ips = xray_strings(value);
+            if !xray_list_has(&ips, "0.0.0.0/0") && !xray_list_has(&ips, "::/0") {
+                continue;
+            }
+        }
+        if let Some(value) = rule.get("port") {
+            if !xray_ports_include(value, 443) {
+                continue;
+            }
+        }
+        return Some(tag);
+    }
+    None
+}
+
+fn xray_follow_fallback<'a>(
+    direct: &HashMap<&str, &'a Map<String, Value>>,
+    mut outbound: &'a Map<String, Value>,
+) -> &'a Map<String, Value> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    seen.insert(val_str(outbound, "tag"));
+    loop {
+        let next = outbound
+            .get("streamSettings")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("sockopt"))
+            .and_then(Value::as_object)
+            .and_then(|so| so.get("fallback"))
+            .and_then(Value::as_object)
+            .and_then(|fb| fb.get("noResponseFallbackDialerProxy"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if next.is_empty() || seen.contains(next) {
+            return outbound;
+        }
+        let Some(&target) = direct.get(next) else {
+            return outbound;
+        };
+        seen.insert(next);
+        outbound = target;
+    }
+}
+
+fn xray_finalmask(outbound: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    outbound
+        .get("streamSettings")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("finalmask"))
+        .and_then(Value::as_object)
+}
+
+fn xray_strings(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(s) => s.split(',').collect(),
+        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn xray_any_or_has(list: &[&str], want: &str) -> bool {
+    if list.iter().any(|item| !item.trim().is_empty()) {
+        xray_list_has(list, want)
+    } else {
+        true
+    }
+}
+
+fn xray_list_has(list: &[&str], want: &str) -> bool {
+    list.iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(want))
+}
+
+fn xray_ports_include(value: &Value, port: i32) -> bool {
+    if let Value::Number(n) = value {
+        return n.as_f64().is_some_and(|f| (f as i64) == port as i64);
+    }
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    for part in text.split(',') {
+        let trimmed = part.trim();
+        let (low, high) = match trimmed.split_once('-') {
+            Some((l, h)) => (l.trim(), Some(h.trim())),
+            None => (trimmed, None),
+        };
+        let Ok(from) = low.parse::<i32>() else {
+            continue;
+        };
+        let to = match high {
+            Some(h) => match h.parse::<i32>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            None => from,
+        };
+        if from <= port && port <= to {
+            return true;
+        }
+    }
+    false
+}
+
+fn xray_aggregate_config(config: &Map<String, Value>) -> bool {
+    if config.get("observatory").is_some_and(|v| !v.is_null())
+        || config.get("burstObservatory").is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    config
+        .get("routing")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("balancers"))
+        .and_then(Value::as_array)
+        .is_some_and(|b| !b.is_empty())
 }
 
 pub fn xray_json_to_share_links(raw_json: &str) -> (String, bool) {
@@ -107,14 +430,10 @@ fn xray_outbound_share_link(outbound: &Map<String, Value>) -> String {
     let Some(base_link) = generate_single_share_link(&flattened) else {
         return String::new();
     };
-    let link = with_xdrive(
+    with_xdrive(
         &with_dial_mode(&with_cipher_suites(base_link.trim(), outbound), outbound),
         xdrive.as_ref(),
-    );
-    if link.starts_with("vmess://") {
-        return vmess_uri_to_v2rayn(&link);
-    }
-    link
+    )
 }
 
 fn flatten_xray_settings(settings: &Map<String, Value>) -> Map<String, Value> {

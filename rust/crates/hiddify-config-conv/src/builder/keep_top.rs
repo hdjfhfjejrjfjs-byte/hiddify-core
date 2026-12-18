@@ -8,6 +8,7 @@ use crate::builder::options::{
     HiddifyOptions, KEEP_TOP_ANSWERING,
 };
 use crate::builder::outbounds::is_dns_outbound;
+use crate::builder::route::{is_rule_group_tag, RULE_GROUP_KEEP_TOP_DEFAULT};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
@@ -36,8 +37,11 @@ const LAZY_OUTBOUND_TYPES: &[&str] = &[
 const LAZY_ENDPOINT_TYPES: &[&str] = &[
     "wireguard",
     "awg",
+    "openvpn-client",
     "openvpn_client",
     "openconnect",
+    "sstp-client",
+    "masque-client",
     "masque_client",
     "warp",
 ];
@@ -353,8 +357,18 @@ pub fn apply_keep_top(
     }
     insert_i64_nonzero(&mut kt, "batch", hopt.keep_top_batch as i64);
     insert_bool_true(&mut kt, "quick", hopt.keep_top_quick);
+    insert_bool_true(&mut kt, "first_found", hopt.keep_top_first_found);
+    insert_i64_nonzero(
+        &mut kt,
+        "first_found_count",
+        keep_top_first_found_count(count) as i64,
+    );
     if !hopt.keep_top_pinned.is_empty() {
         kt.insert("pinned".to_string(), json!(hopt.keep_top_pinned));
+    }
+    let groups = rule_keep_top_groups(options, count);
+    if !groups.is_empty() {
+        kt.insert("groups".to_string(), Value::Array(groups));
     }
     kt.insert(
         "refresh".to_string(),
@@ -371,4 +385,103 @@ pub fn apply_keep_top(
     }
 
     total_managed
+}
+
+/// Mirrors `keepTopFirstFoundCount` in `v2/config/keep_top.go`.
+pub fn keep_top_first_found_count(count: i32) -> i32 {
+    if count <= 0 {
+        return 0;
+    }
+    (2 * count).max(20_i32.min(4 * count))
+}
+
+fn rule_keep_top_groups(options: &Value, count: i32) -> Vec<Value> {
+    let group_count = if count <= 0 {
+        RULE_GROUP_KEEP_TOP_DEFAULT
+    } else {
+        count
+    };
+    let mut groups = Vec::new();
+    if let Some(obs) = options.get("outbounds").and_then(Value::as_array) {
+        for ob in obs {
+            let Some(obj) = ob.as_object() else {
+                continue;
+            };
+            let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let tag = obj.get("tag").and_then(Value::as_str).unwrap_or("");
+            if typ != "selector" || !is_rule_group_tag(tag) {
+                continue;
+            }
+            let members: Vec<String> = obj
+                .get("outbounds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|t| !is_rule_group_tag(t))
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut g = Map::new();
+            if !members.is_empty() {
+                g.insert("outbounds".to_string(), json!(members));
+            }
+            insert_i64_nonzero(&mut g, "count", group_count as i64);
+            groups.push(Value::Object(g));
+        }
+    }
+
+    let mut lazy: HashSet<String> = HashSet::new();
+    for key in ["outbounds", "endpoints"] {
+        if let Some(items) = options.get(key).and_then(Value::as_array) {
+            for item in items {
+                if item.get("lazy").and_then(Value::as_bool) == Some(true) {
+                    if let Some(tag) = item.get("tag").and_then(Value::as_str) {
+                        if !tag.is_empty() {
+                            lazy.insert(tag.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for tag in rule_proxy_targets(options) {
+        if lazy.remove(&tag) {
+            groups.push(json!({
+                "outbounds": [tag],
+                "count": 1
+            }));
+        }
+    }
+    groups
+}
+
+fn rule_proxy_targets(options: &Value) -> Vec<String> {
+    let Some(rules) = options
+        .get("route")
+        .and_then(|r| r.get("rules"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut tags = Vec::new();
+    for rule in rules {
+        let Some(obj) = rule.as_object() else {
+            continue;
+        };
+        let is_default = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map_or(true, |t| t.is_empty() || t == "default");
+        if !is_default || obj.get("action").and_then(Value::as_str) != Some("route") {
+            continue;
+        }
+        if let Some(tag) = obj.get("outbound").and_then(Value::as_str) {
+            if !tag.is_empty() && !tags.iter().any(|t| t == tag) {
+                tags.push(tag.to_string());
+            }
+        }
+    }
+    tags
 }

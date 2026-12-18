@@ -6,16 +6,17 @@
 //! and `setOutbounds` in `v2/config/builder.go`.
 
 use crate::builder::chain::{
-    chain_uses_psiphon, is_chain_extra_security_tag, redirect_removed_psiphon, set_chain_hop,
-    supports_dialer_options,
+    chain_uses_psiphon, first_visible_psiphon, is_chain_extra_security_tag,
+    redirect_removed_psiphon, set_chain_hop, supports_dialer_options,
 };
 use crate::builder::options::{
-    dial_detour, insert_bool_true, insert_str_nonempty,
-    is_predefined_outbound_tag, BuildContext, HiddifyOptions, BALANCER_TOLERANCE,
-    BALANCER_TOLERANCE_RATIO, DEFAULT_PROXY_FIRST,
+    dial_detour, insert_bool_true, insert_str_nonempty, is_predefined_outbound_tag, BuildContext,
+    HiddifyOptions, BALANCER_TOLERANCE, BALANCER_TOLERANCE_RATIO, DEFAULT_PROXY_FIRST,
     OUTBOUND_DIRECT_FRAGMENT_TAG, OUTBOUND_DIRECT_TAG, OUTBOUND_ROUND_ROBIN_TAG,
     OUTBOUND_SELECT_TAG, OUTBOUND_URL_TEST_TAG, OUTBOUND_WARP_CONFIG_DETOUR,
 };
+use crate::builder::tailnet::{is_proxy_endpoint, tailnet_tag};
+use crate::builder::tls_spoof::{patch_outbounds_tls_spoof, TLS_ENGINE_PROTOCOLS};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -767,6 +768,7 @@ fn system_tls_can(tls: &Map<String, Value>, dialer_obj: &Map<String, Value>) -> 
         || s(tls, "client_certificate_path")
         || is_nonempty_list_or_str(tls.get("client_key"))
         || s(tls, "client_key_path")
+        || s(tls, "fragment")
         || b(tls, "fragment")
         || b(tls, "record_fragment")
         || b(tls, "kernel_tx")
@@ -868,7 +870,7 @@ pub fn choose_tls_engines(outbounds: &mut [Value], system_engine: &str) {
             continue;
         };
         let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if !matches!(typ, "vless" | "vmess" | "trojan" | "anytls" | "http") {
+        if !TLS_ENGINE_PROTOCOLS.contains(&typ) {
             continue;
         }
         let transport_type = obj
@@ -973,6 +975,87 @@ pub fn proxy_details_from_doc(doc: &Value) -> BTreeMap<String, String> {
     details
 }
 
+/// Builds a balance group outbound for `members` using the goal-based mode in `opt`.
+/// Mirrors `balanceGroupOptions` in `v2/config/auto_mode.go`.
+pub fn build_balance_group(tag: &str, opt: &HiddifyOptions, members: &[String]) -> Value {
+    let (val, _) = build_balance_group_with_mode(tag, opt, members);
+    val
+}
+
+fn build_balance_group_with_mode<'a>(
+    tag: &str,
+    opt: &'a HiddifyOptions,
+    members: &[String],
+) -> (Value, &'a str) {
+    let mut balancer_map = Map::new();
+    balancer_map.insert("type".to_string(), Value::String("balancer".to_string()));
+    balancer_map.insert("tag".to_string(), Value::String(tag.to_string()));
+    balancer_map.insert("outbounds".to_string(), json!(members));
+    balancer_map.insert("interrupt_exist_connections".to_string(), Value::Bool(true));
+
+    // Goal-based auto modes (`v2/config/auto_mode.go` `36129fff` + `70036760` parity).
+    let mut eff_mode = opt.default_proxy.as_str();
+    let mut sub_strategy =
+        crate::builder::options::normalize_subscription_strategy(&opt.balancer_strategy);
+    if sub_strategy == crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE {
+        if !matches!(
+            eff_mode,
+            crate::builder::options::DEFAULT_PROXY_STABLE
+                | crate::builder::options::DEFAULT_PROXY_GAMING
+                | crate::builder::options::DEFAULT_PROXY_STREAMING
+        ) {
+            eff_mode = crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE;
+        }
+        sub_strategy = "";
+    }
+    match eff_mode {
+        crate::builder::options::DEFAULT_PROXY_STABLE => {
+            balancer_map.insert(
+                "strategy".to_string(),
+                Value::String("lowest-delay".to_string()),
+            );
+            balancer_map.insert("tolerance".to_string(), Value::from(100));
+            balancer_map.insert("tolerance_ratio".to_string(), json!(1.0));
+        }
+        crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE => {
+            balancer_map.insert("strategy".to_string(), Value::String("pool".to_string()));
+            balancer_map.insert("pool".to_string(), Value::from(1));
+        }
+        crate::builder::options::DEFAULT_PROXY_GAMING => {
+            balancer_map.insert(
+                "strategy".to_string(),
+                Value::String("lowest-delay".to_string()),
+            );
+            balancer_map.insert("tolerance".to_string(), Value::from(100));
+            balancer_map.insert("tolerance_ratio".to_string(), json!(0.2));
+            balancer_map.insert("jitter_weight".to_string(), json!(2.0));
+        }
+        crate::builder::options::DEFAULT_PROXY_STREAMING => {
+            balancer_map.insert(
+                "strategy".to_string(),
+                Value::String("lowest-delay".to_string()),
+            );
+            balancer_map.insert("tolerance".to_string(), Value::from(100));
+            balancer_map.insert("tolerance_ratio".to_string(), json!(0.3));
+            balancer_map.insert("jitter_weight".to_string(), json!(1.0));
+        }
+        _ => {
+            if !sub_strategy.is_empty() {
+                balancer_map.insert(
+                    "strategy".to_string(),
+                    Value::String(sub_strategy.to_string()),
+                );
+                balancer_map.insert("delay_acceptable_ratio".to_string(), Value::from(2));
+            } else {
+                balancer_map.insert("strategy".to_string(), Value::String("pool".to_string()));
+                balancer_map.insert("tolerance".to_string(), Value::from(100));
+                balancer_map.insert("tolerance_ratio".to_string(), json!(0.5));
+            }
+        }
+    }
+    (Value::Object(balancer_map), eff_mode)
+}
+
 /// Builds the full `outbounds` and `endpoints` lists and returns `main_detour`.
 /// Mirrors `setOutbounds` in `v2/config/builder.go`.
 pub fn build_outbounds(
@@ -980,6 +1063,16 @@ pub fn build_outbounds(
     opt: &HiddifyOptions,
     ctx: &BuildContext,
 ) -> Result<(Vec<Value>, Vec<Value>, String), String> {
+    let (obs, eps, detour, _) = build_outbounds_with_warnings(input, opt, ctx)?;
+    Ok((obs, eps, detour))
+}
+
+/// Variant of [`build_outbounds`] that also returns non-fatal warnings (e.g. skipped SNI spoof).
+pub fn build_outbounds_with_warnings(
+    input: &Value,
+    opt: &HiddifyOptions,
+    ctx: &BuildContext,
+) -> Result<(Vec<Value>, Vec<Value>, String, Vec<String>), String> {
     let mut outbounds = Vec::new();
     let mut endpoints = Vec::new();
     let mut tags = Vec::new();
@@ -989,6 +1082,7 @@ pub fn build_outbounds(
     let mut removed_psiphon: HashSet<String> = HashSet::new();
 
     if let Some(in_outbounds) = input.get("outbounds").and_then(Value::as_array) {
+        let wanted_psiphon = first_visible_psiphon(in_outbounds);
         for raw_out in in_outbounds {
             let Some(raw_obj) = raw_out.as_object() else {
                 continue;
@@ -1016,7 +1110,10 @@ pub fn build_outbounds(
                         continue;
                     }
                     if typ == "psiphon" {
-                        if chain_psiphon || !kept_psiphon.is_empty() {
+                        if chain_psiphon
+                            || !kept_psiphon.is_empty()
+                            || (!wanted_psiphon.is_empty() && tag != wanted_psiphon)
+                        {
                             removed_psiphon.insert(tag);
                             continue;
                         }
@@ -1046,7 +1143,10 @@ pub fn build_outbounds(
             }
             let mut ep = raw_ep.clone();
             patch_warp_endpoint(&mut ep, true);
-            if !tag.contains("§hide§") {
+            let selectable = ep
+                .as_object()
+                .map_or(false, is_proxy_endpoint);
+            if selectable && !tag.contains("§hide§") {
                 tags.push(tag);
             }
             endpoints.push(ep);
@@ -1057,6 +1157,7 @@ pub fn build_outbounds(
     let main_detour = set_chain_hop(opt, &mut outbounds, &mut endpoints)?;
     fit_wireguard_in_wireguard(&mut endpoints);
     warp_behind_detour(&mut outbounds, &mut endpoints);
+    let warnings = patch_outbounds_tls_spoof(&mut outbounds, opt, ctx);
 
     let system_engine = if opt.use_system_tls_engine.unwrap_or(true) {
         ctx.system_tls_engine.as_str()
@@ -1066,6 +1167,9 @@ pub fn build_outbounds(
     choose_tls_engines(&mut outbounds, system_engine);
 
     if tags.is_empty() {
+        if tailnet_tag(&endpoints).is_some() {
+            return Err("profile has no usable outbound: its Tailscale endpoint has no exit_node, so it reaches only the tailnet; add a proxy or set exit_node".to_string());
+        }
         return Err("profile has no usable outbound".to_string());
     }
 
@@ -1087,63 +1191,7 @@ pub fn build_outbounds(
         "delay_acceptable_ratio": 2
     });
 
-    let mut balancer_map = Map::new();
-    balancer_map.insert("type".to_string(), Value::String("balancer".to_string()));
-    balancer_map.insert(
-        "tag".to_string(),
-        Value::String(OUTBOUND_ROUND_ROBIN_TAG.to_string()),
-    );
-    balancer_map.insert("outbounds".to_string(), json!(tags));
-    balancer_map.insert("interrupt_exist_connections".to_string(), Value::Bool(true));
-
-    // Goal-based auto modes (`v2/config/auto_mode.go` `36129fff` + `70036760` parity).
-    let mut eff_mode = opt.default_proxy.as_str();
-    let mut sub_strategy = crate::builder::options::normalize_subscription_strategy(&opt.balancer_strategy);
-    if sub_strategy == crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE {
-        if !matches!(
-            eff_mode,
-            crate::builder::options::DEFAULT_PROXY_STABLE
-                | crate::builder::options::DEFAULT_PROXY_GAMING
-                | crate::builder::options::DEFAULT_PROXY_STREAMING
-        ) {
-            eff_mode = crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE;
-        }
-        sub_strategy = "";
-    }
-    match eff_mode {
-        crate::builder::options::DEFAULT_PROXY_STABLE => {
-            balancer_map.insert("strategy".to_string(), Value::String("lowest-delay".to_string()));
-            balancer_map.insert("tolerance".to_string(), Value::from(100));
-            balancer_map.insert("tolerance_ratio".to_string(), json!(1.0));
-        }
-        crate::builder::options::DEFAULT_PROXY_FIRST_ALIVE => {
-            balancer_map.insert("strategy".to_string(), Value::String("pool".to_string()));
-            balancer_map.insert("pool".to_string(), Value::from(1));
-        }
-        crate::builder::options::DEFAULT_PROXY_GAMING => {
-            balancer_map.insert("strategy".to_string(), Value::String("lowest-delay".to_string()));
-            balancer_map.insert("tolerance".to_string(), Value::from(100));
-            balancer_map.insert("tolerance_ratio".to_string(), json!(0.2));
-            balancer_map.insert("jitter_weight".to_string(), json!(2.0));
-        }
-        crate::builder::options::DEFAULT_PROXY_STREAMING => {
-            balancer_map.insert("strategy".to_string(), Value::String("lowest-delay".to_string()));
-            balancer_map.insert("tolerance".to_string(), Value::from(100));
-            balancer_map.insert("tolerance_ratio".to_string(), json!(0.3));
-            balancer_map.insert("jitter_weight".to_string(), json!(1.0));
-        }
-        _ => {
-            if !sub_strategy.is_empty() {
-                balancer_map.insert("strategy".to_string(), Value::String(sub_strategy.to_string()));
-                balancer_map.insert("delay_acceptable_ratio".to_string(), Value::from(2));
-            } else {
-                balancer_map.insert("strategy".to_string(), Value::String("pool".to_string()));
-                balancer_map.insert("tolerance".to_string(), Value::from(100));
-                balancer_map.insert("tolerance_ratio".to_string(), json!(0.5));
-            }
-        }
-    }
-    let balancer = Value::Object(balancer_map);
+    let (balancer, eff_mode) = build_balance_group_with_mode(OUTBOUND_ROUND_ROBIN_TAG, opt, &tags);
 
     let mut selector_tags = tags.clone();
     if tags.len() > 1 {
@@ -1193,5 +1241,5 @@ pub fn build_outbounds(
         "tls_fragment": Value::Object(df_frag)
     }));
 
-    Ok((final_outbounds, endpoints, main_detour))
+    Ok((final_outbounds, endpoints, main_detour, warnings))
 }

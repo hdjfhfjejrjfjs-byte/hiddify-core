@@ -105,9 +105,12 @@ pub fn proxy_items(tree: &Map<String, Value>) -> Vec<ProxyItem> {
             }
             let mut copied = Map::with_capacity(object.len());
             for (k, v) in object {
-                if k != "tag" && k != "detour" {
+                if k != "tag" && k != "detour" && k != "handshake_detour" {
                     copied.insert(k.clone(), v.clone());
                 }
+            }
+            if let Some(Value::Object(masque)) = copied.get_mut("masque") {
+                masque.remove("handshake_detour");
             }
             let Ok(content) = marshal_go_canonical(&Value::Object(copied)) else {
                 continue;

@@ -5,9 +5,11 @@
 
 use crate::builder::options::{
     insert_bool_true, insert_str_nonempty, insert_u64_nonzero, tun_auto_redirect, tun_stack,
-    BuildContext, HiddifyOptions, INBOUND_DIRECT_TAG, INBOUND_LAN_SHARING_TAG, INBOUND_MIXED_TAG,
-    INBOUND_REDIRECT, INBOUND_TPROXY, INBOUND_TUN_TAG, PROXY_USER,
+    BuildContext, HiddifyOptions, INBOUND_APP_TAG, INBOUND_DIRECT_TAG, INBOUND_LAN_SHARING_TAG,
+    INBOUND_MIXED_TAG, INBOUND_REDIRECT, INBOUND_TPROXY, INBOUND_TUN_TAG, PROXY_USER,
+    TUN_ADDRESSES,
 };
+use crate::builder::tun_options::tun_route_exclude_address;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -79,6 +81,19 @@ fn proxy_listeners(hopt: &HiddifyOptions, ipv6: bool) -> Vec<ProxyListener> {
             });
         }
     }
+    if hopt.enable_tun && hopt.app_proxy_port > 0 && !hopt.app_proxy_secret.is_empty() {
+        let taken = (shared && hopt.lan_sharing_port == hopt.app_proxy_port)
+            || listeners.iter().any(|l| l.port == hopt.app_proxy_port);
+        if !taken {
+            listeners.push(ProxyListener {
+                tag: INBOUND_APP_TAG.to_string(),
+                addr: "127.0.0.1".to_string(),
+                port: hopt.app_proxy_port,
+                users: secret_users(&hopt.app_proxy_secret),
+                system_proxy: false,
+            });
+        }
+    }
     if shared {
         let every = if ipv6 { "::" } else { "0.0.0.0" };
         listeners.push(ProxyListener {
@@ -104,18 +119,42 @@ fn redirect_available(ctx: &BuildContext) -> bool {
 
 /// Appends Hiddify's inbounds (TUN, mixed/LAN sharing, optional transparent ports) to `inbounds`.
 pub fn append_inbounds(inbounds: &mut Vec<Value>, hopt: &HiddifyOptions, ctx: &BuildContext) {
+    let _ = try_append_inbounds(inbounds, hopt, ctx);
+}
+
+/// Fallible counterpart of [`append_inbounds`] returning validation errors (e.g. invalid
+/// `route-exclude-address`) and non-fatal warnings.
+pub fn try_append_inbounds(
+    inbounds: &mut Vec<Value>,
+    hopt: &HiddifyOptions,
+    ctx: &BuildContext,
+) -> Result<Vec<String>, String> {
     let ipv6_enable = ctx.ipv6_supported;
+    let mut warnings = Vec::new();
 
     if hopt.enable_tun {
+        let (route_exclude, warn) = tun_route_exclude_address(hopt, ctx)?;
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
         let mut tun = Map::new();
         tun.insert("type".to_string(), Value::String("tun".to_string()));
         tun.insert("tag".to_string(), Value::String(INBOUND_TUN_TAG.to_string()));
         insert_u64_nonzero(&mut tun, "mtu", hopt.mtu as u64);
-        tun.insert(
-            "address".to_string(),
-            json!(["172.19.0.1/28", "fdfe:dcba:9876::1/126"]),
-        );
+        let addresses: Vec<&str> = if ctx.host_has_ipv6 {
+            TUN_ADDRESSES.to_vec()
+        } else {
+            TUN_ADDRESSES
+                .iter()
+                .copied()
+                .filter(|a| !a.contains(':'))
+                .collect()
+        };
+        tun.insert("address".to_string(), json!(addresses));
         tun.insert("auto_route".to_string(), Value::Bool(true));
+        if !route_exclude.is_empty() {
+            tun.insert("route_exclude_address".to_string(), json!(route_exclude));
+        }
         insert_bool_true(&mut tun, "auto_redirect", tun_auto_redirect(hopt, ctx));
         insert_bool_true(&mut tun, "strict_route", hopt.strict_route);
         insert_str_nonempty(&mut tun, "stack", tun_stack(&hopt.tun_stack));
@@ -136,7 +175,7 @@ pub fn append_inbounds(inbounds: &mut Vec<Value>, hopt: &HiddifyOptions, ctx: &B
     }
 
     if !transparent_ports_open(hopt) {
-        return;
+        return Ok(warnings);
     }
 
     let binds: Vec<&str> = if hopt.allow_connection_from_lan {
@@ -185,6 +224,7 @@ pub fn append_inbounds(inbounds: &mut Vec<Value>, hopt: &HiddifyOptions, ctx: &B
             inbounds.push(Value::Object(m));
         }
     }
+    Ok(warnings)
 }
 
 /// Inspects (`take = false`) or clears (`take = true`) `set_system_proxy` on mixed/http inbounds.

@@ -2,18 +2,207 @@
 //!
 //! Mirrors `v2/config/route_rules.go` and `setRoutingOptions` in `v2/config/builder.go`.
 
-use crate::builder::dns::build_force_direct_dns_rules;
+use crate::builder::chain::chain_tag_display;
+use crate::builder::dns::{build_force_direct_dns_rules, remote_dns_route_rule};
 use crate::builder::options::{
     client_dns_strategy, dns_strategy, format_go_duration_secs, insert_bool_true,
-    insert_str_nonempty, ipv6_by_outbound, ipv6_for_clients, BuildContext, DomainStrategy,
-    HiddifyOptions, DEFAULT_DNS_TTL, DNS_FAKE_TAG, DNS_MULTI_DIRECT_TAG, DNS_MULTI_REMOTE_TAG,
-    OUTBOUND_DIRECT_FRAGMENT_TAG, OUTBOUND_DIRECT_TAG, OUTBOUND_SELECT_TAG,
+    insert_str_nonempty, ipv6_by_outbound, ipv6_for_clients, starts_on_balance, BuildContext,
+    DomainStrategy, HiddifyOptions, BALANCER_TOLERANCE, BALANCER_TOLERANCE_RATIO,
+    CHAIN_STATUS_EXTRA_SECURITY, DEFAULT_DNS_TTL, DEFAULT_PROXY_FIRST, DNS_FAKE_TAG,
+    DNS_MULTI_DIRECT_TAG, DNS_MULTI_REMOTE_TAG, INBOUND_DIRECT_TAG, INBOUND_LAN_SHARING_TAG,
+    INBOUND_REDIRECT, INBOUND_TPROXY, INBOUND_TUN_TAG, OUTBOUND_DIRECT_FRAGMENT_TAG,
+    OUTBOUND_DIRECT_TAG, OUTBOUND_ROUND_ROBIN_TAG, OUTBOUND_SELECT_TAG, OUTBOUND_URL_TEST_TAG,
 };
+use crate::builder::outbounds::build_balance_group;
+use crate::builder::tailnet::{tailnet_dns_rule, tailnet_route_rule};
+use crate::builder::tun_options::parse_cidr_or_ip_masked;
+use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 const RULE_SET_UPDATE_INTERVAL_SECS: i64 = 5 * 24 * 3600;
+const UNOWNED_TUN_BLOCK: &str = "block";
+const UNOWNED_TUN_BYPASS: &str = "bypass";
+const LOOPBACK_PREFIXES: &[&str] = &["127.0.0.0/8", "::1/128"];
+
+pub const RULE_GROUP_MARKER: &str = "§rule-";
+pub const RULE_GROUP_KEEP_TOP_DEFAULT: i32 = 3;
+
+pub fn is_rule_group_tag(tag: &str) -> bool {
+    tag.contains(RULE_GROUP_MARKER)
+}
+
+fn rule_group_tag(name: &str, n: usize) -> String {
+    format!("{name} {RULE_GROUP_MARKER}{n}§")
+}
+
+fn selectable_proxies(outbounds: &[Value]) -> Vec<String> {
+    for out in outbounds {
+        let Some(obj) = out.as_object() else {
+            continue;
+        };
+        if obj.get("tag").and_then(Value::as_str) != Some(OUTBOUND_SELECT_TAG)
+            || obj.get("type").and_then(Value::as_str) != Some("selector")
+        {
+            continue;
+        }
+        let mut proxies = Vec::new();
+        if let Some(arr) = obj.get("outbounds").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(tag) = item.as_str() {
+                    if tag != OUTBOUND_URL_TEST_TAG && tag != OUTBOUND_ROUND_ROBIN_TAG {
+                        proxies.push(tag.to_string());
+                    }
+                }
+            }
+        }
+        return proxies;
+    }
+    Vec::new()
+}
+
+/// Mirrors `unownedTunRule` in `v2/config/block_unowned_tun.go`.
+pub fn unowned_tun_rule(hopt: &HiddifyOptions) -> Option<Value> {
+    if !hopt.enable_tun {
+        return None;
+    }
+    let mut rule = Map::new();
+    rule.insert("type".to_string(), Value::String("logical".to_string()));
+    rule.insert("mode".to_string(), Value::String("and".to_string()));
+    rule.insert(
+        "rules".to_string(),
+        json!([
+            {
+                "inbound": [INBOUND_TUN_TAG],
+                "network": ["tcp", "udp"]
+            },
+            {
+                "package_name_regex": ["^"],
+                "invert": true
+            }
+        ]),
+    );
+    match hopt.unowned_tun.as_str() {
+        UNOWNED_TUN_BLOCK => {
+            rule.insert("action".to_string(), Value::String("reject".to_string()));
+            rule.insert("method".to_string(), Value::String("default".to_string()));
+            rule.insert("no_drop".to_string(), Value::Bool(true));
+        }
+        UNOWNED_TUN_BYPASS => {
+            rule.insert("action".to_string(), Value::String("route".to_string()));
+            rule.insert(
+                "outbound".to_string(),
+                Value::String(OUTBOUND_DIRECT_TAG.to_string()),
+            );
+        }
+        _ => return None,
+    }
+    Some(Value::Object(rule))
+}
+
+fn lan_facing_inbounds(inbounds: &[Value], hopt: &HiddifyOptions) -> Vec<String> {
+    if !hopt.allow_connection_from_lan {
+        return Vec::new();
+    }
+    let mut tags = Vec::new();
+    for inbound in inbounds {
+        let Some(tag) = inbound.get("tag").and_then(Value::as_str) else {
+            continue;
+        };
+        if tag.starts_with(INBOUND_LAN_SHARING_TAG) {
+            tags.push(tag.to_string());
+        } else if (tag.starts_with(INBOUND_TPROXY)
+            || tag.starts_with(INBOUND_REDIRECT)
+            || tag.starts_with(INBOUND_DIRECT_TAG))
+            && (tag.ends_with("0.0.0.0") || tag.ends_with("::"))
+        {
+            tags.push(tag.to_string());
+        }
+    }
+    tags
+}
+
+fn lan_sharing_allowed_prefixes(entries: &[String]) -> Result<Vec<String>, String> {
+    let mut prefixes = Vec::new();
+    for raw in entries {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let parsed = parse_cidr_or_ip_masked(entry).map_err(|_| {
+            format!("lan-sharing-allowed-ips: {entry:?} is not an IP address or a CIDR range")
+        })?;
+        prefixes.push(parsed.format_canonical());
+    }
+    if prefixes.is_empty() {
+        return Ok(Vec::new());
+    }
+    for &lb in LOOPBACK_PREFIXES {
+        prefixes.push(lb.to_string());
+    }
+    Ok(prefixes)
+}
+
+fn lan_sharing_trusted_ssids(hopt: &HiddifyOptions) -> Vec<String> {
+    let mut ssids: Vec<String> = hopt
+        .lan_sharing_trusted_wifi
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if ssids.is_empty() {
+        return Vec::new();
+    }
+    if hopt.lan_sharing_trust_wired {
+        ssids.push(String::new());
+    }
+    ssids
+}
+
+/// Mirrors `lanSharingGuardRules` in `v2/config/lan_sharing_guard.go`.
+pub fn lan_sharing_guard_rules(
+    inbounds: &[Value],
+    hopt: &HiddifyOptions,
+) -> Result<Vec<Value>, String> {
+    let tags = lan_facing_inbounds(inbounds, hopt);
+    if tags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let allowed = lan_sharing_allowed_prefixes(&hopt.lan_sharing_allowed_ips)?;
+    let mut rules = Vec::new();
+    let mut push_refuse = |conditions: Vec<Map<String, Value>>| {
+        let mut and = Vec::with_capacity(conditions.len() + 1);
+        and.push(json!({ "inbound": tags }));
+        for mut cond in conditions {
+            cond.insert("invert".to_string(), Value::Bool(true));
+            and.push(Value::Object(cond));
+        }
+        rules.push(json!({
+            "type": "logical",
+            "mode": "and",
+            "rules": and,
+            "action": "reject",
+            "method": "default",
+            "no_drop": true
+        }));
+    };
+    if !allowed.is_empty() {
+        let mut cond = Map::new();
+        cond.insert("source_ip_cidr".to_string(), json!(allowed));
+        push_refuse(vec![cond]);
+    }
+    let ssids = lan_sharing_trusted_ssids(hopt);
+    if !ssids.is_empty() {
+        let mut wifi_cond = Map::new();
+        wifi_cond.insert("wifi_ssid".to_string(), json!(ssids));
+        let mut lb_cond = Map::new();
+        lb_cond.insert("source_ip_cidr".to_string(), json!(LOOPBACK_PREFIXES));
+        push_refuse(vec![wifi_cond, lb_cond]);
+    }
+    Ok(rules)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuleOutbound {
@@ -152,31 +341,145 @@ pub fn split_ports(values: &[String]) -> (Vec<u16>, Vec<String>) {
     (ports, ranges)
 }
 
-struct AppRouteRulesBuilder {
+struct AppRouteRulesBuilder<'a> {
     region: String,
     fake_dns: bool,
     strategy: DomainStrategy,
     main_detour: String,
+    hopt: &'a HiddifyOptions,
+    proxies: Vec<String>,
+    chained: bool,
     route_rules: Vec<Value>,
     dns_rules: Vec<Value>,
     rule_sets: Vec<Value>,
+    outbounds: Vec<Value>,
     tag_by_url: HashMap<String, String>,
     used_tags: HashSet<String>,
+    tag_by_filter: HashMap<String, String>,
+    taken_tags: HashSet<String>,
+    proxy_targets: Vec<String>,
 }
 
-impl AppRouteRulesBuilder {
-    fn new(hopt: &HiddifyOptions, main_detour: &str) -> Self {
+impl<'a> AppRouteRulesBuilder<'a> {
+    fn new(
+        hopt: &'a HiddifyOptions,
+        main_detour: &str,
+        outbounds: &[Value],
+        endpoints: &[Value],
+    ) -> Self {
+        let mut taken_tags = HashSet::new();
+        for item in outbounds.iter().chain(endpoints.iter()) {
+            if let Some(tag) = item.get("tag").and_then(Value::as_str) {
+                if !tag.is_empty() {
+                    taken_tags.insert(tag.to_string());
+                }
+            }
+        }
         Self {
             region: hopt.region.clone(),
             fake_dns: hopt.enable_fake_dns,
             strategy: hopt.direct_dns_domain_strategy,
             main_detour: main_detour.to_string(),
+            hopt,
+            proxies: selectable_proxies(outbounds),
+            chained: hopt.chain_status == CHAIN_STATUS_EXTRA_SECURITY,
             route_rules: Vec::new(),
             dns_rules: Vec::new(),
             rule_sets: Vec::new(),
+            outbounds: Vec::new(),
             tag_by_url: HashMap::new(),
             used_tags: HashSet::new(),
+            tag_by_filter: HashMap::new(),
+            taken_tags,
+            proxy_targets: Vec::new(),
         }
+    }
+
+    fn proxy_outbound(&mut self, raw_filter: &str) -> String {
+        let filter = raw_filter.trim();
+        if filter.is_empty() || self.chained {
+            return self.main_detour.clone();
+        }
+        if let Some(tag) = self.tag_by_filter.get(filter) {
+            return tag.clone();
+        }
+        let mut tag = self.main_detour.clone();
+        if let Ok(re) = Regex::new(&format!("(?i){filter}")) {
+            let members: Vec<String> = self
+                .proxies
+                .iter()
+                .filter(|proxy| re.is_match(chain_tag_display(proxy)))
+                .cloned()
+                .collect();
+            match members.len() {
+                0 => {}
+                1 => tag = members[0].clone(),
+                _ => tag = self.add_rule_group(filter, &members),
+            }
+        }
+        if tag != self.main_detour && !self.proxy_targets.contains(&tag) {
+            self.proxy_targets.push(tag.clone());
+        }
+        self.tag_by_filter.insert(filter.to_string(), tag.clone());
+        tag
+    }
+
+    fn add_rule_group(&mut self, name: &str, members: &[String]) -> String {
+        let mut n = 1usize;
+        while self.taken_tags.contains(&rule_group_tag(name, n))
+            || self
+                .taken_tags
+                .contains(&rule_group_tag(OUTBOUND_URL_TEST_TAG, n))
+            || self
+                .taken_tags
+                .contains(&rule_group_tag(OUTBOUND_ROUND_ROBIN_TAG, n))
+        {
+            n += 1;
+        }
+        let tag = rule_group_tag(name, n);
+        let mut selector_tags = members.to_vec();
+        let mut default_select = members[0].clone();
+        let mut groups = Vec::new();
+        if members.len() > 1 {
+            let lowest = rule_group_tag(OUTBOUND_URL_TEST_TAG, n);
+            let balance = rule_group_tag(OUTBOUND_ROUND_ROBIN_TAG, n);
+            groups.push(json!({
+                "type": "balancer",
+                "tag": lowest,
+                "outbounds": members,
+                "tolerance": BALANCER_TOLERANCE,
+                "tolerance_ratio": BALANCER_TOLERANCE_RATIO,
+                "interrupt_exist_connections": true,
+                "strategy": "lowest-delay",
+                "delay_acceptable_ratio": 2
+            }));
+            groups.push(build_balance_group(&balance, self.hopt, members));
+            let mut st = vec![lowest.clone(), balance.clone()];
+            st.extend(selector_tags);
+            selector_tags = st;
+            if self.hopt.default_proxy == DEFAULT_PROXY_FIRST {
+                // keep members[0]
+            } else if starts_on_balance(&self.hopt.default_proxy) {
+                default_select = balance;
+            } else {
+                default_select = lowest;
+            }
+        }
+        for g in &groups {
+            if let Some(gt) = g.get("tag").and_then(Value::as_str) {
+                self.taken_tags.insert(gt.to_string());
+            }
+        }
+        self.taken_tags.insert(tag.clone());
+        self.outbounds.push(json!({
+            "type": "selector",
+            "tag": tag,
+            "outbounds": selector_tags,
+            "default": default_select,
+            "interrupt_exist_connections": true
+        }));
+        self.outbounds.extend(groups);
+        tag
     }
 
     fn rule_set(&mut self, raw_url: &str) -> Option<String> {
@@ -335,11 +638,14 @@ impl AppRouteRulesBuilder {
                 r.insert("method".to_string(), Value::String("default".to_string()));
             }
             RuleOutbound::Proxy => {
+                let filter = rule
+                    .get("proxy_filter")
+                    .or_else(|| rule.get("proxyFilter"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let target = self.proxy_outbound(filter);
                 r.insert("action".to_string(), Value::String("route".to_string()));
-                r.insert(
-                    "outbound".to_string(),
-                    Value::String(self.main_detour.clone()),
-                );
+                r.insert("outbound".to_string(), Value::String(target));
             }
         }
         self.route_rules.push(Value::Object(r));
@@ -441,7 +747,38 @@ pub fn build_routing_and_dns_rules(
     main_detour: &str,
     dns: &mut Value,
 ) -> Value {
-    let mut dns_rules = build_force_direct_dns_rules(hopt);
+    let mut empty_outbounds = Vec::new();
+    build_routing_and_dns_rules_full(
+        hopt,
+        ctx,
+        main_detour,
+        dns,
+        &mut empty_outbounds,
+        &[],
+        &[],
+        None,
+    )
+    .unwrap_or_else(|_| json!({}))
+}
+
+/// Full counterpart of [`build_routing_and_dns_rules`] supporting `proxy_filter` outbound groups,
+/// tailnet routing/DNS rules, unowned TUN rules, remote DNS protection, and LAN sharing guards.
+#[allow(clippy::too_many_arguments)]
+pub fn build_routing_and_dns_rules_full(
+    hopt: &HiddifyOptions,
+    ctx: &BuildContext,
+    main_detour: &str,
+    dns: &mut Value,
+    outbounds: &mut Vec<Value>,
+    endpoints: &[Value],
+    inbounds: &[Value],
+    tailnet: Option<&str>,
+) -> Result<Value, String> {
+    let mut dns_rules = Vec::new();
+    if tailnet.is_some() {
+        dns_rules.push(tailnet_dns_rule(hopt));
+    }
+    dns_rules.extend(build_force_direct_dns_rules(hopt));
     let mut route_rules: Vec<Value> = Vec::new();
     let mut rule_sets: Vec<Value> = Vec::new();
 
@@ -450,39 +787,7 @@ pub fn build_routing_and_dns_rules(
         .as_ref()
         .is_some_and(|v| !v.is_null() && v.is_object());
 
-    if hopt.bypass_lan && !use_app_rules {
-        route_rules.push(json!({
-            "ip_version": 6,
-            "ip_is_private": true,
-            "action": "route",
-            "outbound": OUTBOUND_DIRECT_TAG
-        }));
-    }
-
-    let mut ipv6_reject = Map::new();
-    ipv6_reject.insert("ip_version".to_string(), Value::from(6));
-    let unavail_via = ipv6_by_outbound(hopt.ipv6_mode, main_detour);
-    insert_str_nonempty(&mut ipv6_reject, "ipv6_unavailable_via", &unavail_via);
-    ipv6_reject.insert("action".to_string(), Value::String("reject".to_string()));
-    ipv6_reject.insert("method".to_string(), Value::String("default".to_string()));
-    route_rules.push(Value::Object(ipv6_reject));
-
-    route_rules.push(json!({ "action": "sniff" }));
-    route_rules.push(json!({
-        "protocol": ["dns"],
-        "action": "hijack-dns"
-    }));
-    // Upstream Go `v2/config/builder.go:774`: `resolve` runs right after `sniff` + `hijack-dns`,
-    // and only when user/region rules from `user_rules_at` onward route by destination IP.
-    let resolve_at = route_rules.len();
-    route_rules.push(json!({
-        "ip_cidr": ["10.10.34.0/24", "2001:4188:2:600:10:10:34:0/120"],
-        "action": "route",
-        "outbound": main_detour
-    }));
-    let user_rules_at = route_rules.len();
-
-    let mut app_rules = AppRouteRulesBuilder::new(hopt, main_detour);
+    let mut app_rules = AppRouteRulesBuilder::new(hopt, main_detour, outbounds, endpoints);
     if use_app_rules {
         if let Some(rules_arr) = hopt
             .route_rule
@@ -499,6 +804,58 @@ pub fn build_routing_and_dns_rules(
                 }
             }
         }
+        outbounds.extend(std::mem::take(&mut app_rules.outbounds));
+    }
+
+    if hopt.bypass_lan && !use_app_rules {
+        route_rules.push(json!({
+            "ip_version": 6,
+            "ip_is_private": true,
+            "action": "route",
+            "outbound": OUTBOUND_DIRECT_TAG
+        }));
+    }
+
+    let mut ipv6_via = vec![ipv6_by_outbound(hopt.ipv6_mode, main_detour)];
+    if ipv6_for_clients(hopt.ipv6_mode) && use_app_rules {
+        ipv6_via.extend(app_rules.proxy_targets.iter().cloned());
+    }
+    for via in ipv6_via {
+        let mut ipv6_reject = Map::new();
+        ipv6_reject.insert("ip_version".to_string(), Value::from(6));
+        insert_str_nonempty(&mut ipv6_reject, "ipv6_unavailable_via", &via);
+        ipv6_reject.insert("action".to_string(), Value::String("reject".to_string()));
+        ipv6_reject.insert("method".to_string(), Value::String("default".to_string()));
+        ipv6_reject.insert("no_drop".to_string(), Value::Bool(true));
+        route_rules.push(Value::Object(ipv6_reject));
+    }
+
+    route_rules.push(json!({ "action": "sniff" }));
+    route_rules.push(json!({
+        "protocol": ["dns"],
+        "action": "hijack-dns"
+    }));
+    if let Some(rule) = unowned_tun_rule(hopt) {
+        route_rules.push(rule);
+    }
+    if let Some(tag) = tailnet {
+        route_rules.push(tailnet_route_rule(tag));
+    }
+    // Upstream Go `v2/config/builder.go`: `resolve` runs right after `sniff` + `hijack-dns`
+    // (and unowned-TUN / tailnet rules), only when user/region rules from `user_rules_at` onward
+    // route by destination IP.
+    let resolve_at = route_rules.len();
+    route_rules.push(json!({
+        "ip_cidr": ["10.10.34.0/24", "2001:4188:2:600:10:10:34:0/120"],
+        "action": "route",
+        "outbound": main_detour
+    }));
+    if let Some(rule) = remote_dns_route_rule(hopt, main_detour) {
+        route_rules.push(rule);
+    }
+    let user_rules_at = route_rules.len();
+
+    if use_app_rules {
         route_rules.extend(app_rules.route_rules);
     }
 
@@ -650,6 +1007,12 @@ pub fn build_routing_and_dns_rules(
         }
     }
 
+    let mut guard = lan_sharing_guard_rules(inbounds, hopt)?;
+    if !guard.is_empty() {
+        guard.extend(route_rules);
+        route_rules = guard;
+    }
+
     let remote_client_strat = client_dns_strategy(hopt.remote_dns_domain_strategy, hopt.ipv6_mode);
     let main_ipv6_via = ipv6_by_outbound(hopt.ipv6_mode, main_detour);
 
@@ -717,12 +1080,13 @@ pub fn build_routing_and_dns_rules(
         "default_domain_resolver".to_string(),
         Value::Object(default_resolver),
     );
+    insert_bool_true(&mut route, "find_process", hopt.find_process);
     insert_bool_true(&mut route, "ipv6_fallback", ipv6_for_clients(hopt.ipv6_mode));
     if let Some(bl) = hopt.blocklist.as_ref().filter(|v| v.is_object()) {
         route.insert("blocklist".to_string(), bl.clone());
     }
 
-    Value::Object(route)
+    Ok(Value::Object(route))
 }
 
 fn rule_routes_by_ip(rule: &Value) -> bool {

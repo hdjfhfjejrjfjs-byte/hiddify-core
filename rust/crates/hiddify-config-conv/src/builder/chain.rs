@@ -2,6 +2,7 @@
 //!
 //! Mirrors `v2/config/chain.go`.
 
+use crate::builder::chain_profile::chain_profile_hop;
 use crate::builder::options::{
     dial_detour, dns_strategy, format_go_duration_ms, format_go_duration_secs, insert_bool_true,
     insert_i64_nonzero, insert_str_nonempty, insert_u64_nonzero, ChainHopOptions,
@@ -108,6 +109,22 @@ pub fn supports_dialer_options(typ: &str) -> bool {
     )
 }
 
+/// Returns the tag of the first non-hidden Psiphon outbound, or empty when every Psiphon is hidden.
+pub fn first_visible_psiphon(outbounds: &[Value]) -> String {
+    for ob in outbounds {
+        let Some(obj) = ob.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("psiphon") {
+            let tag = obj.get("tag").and_then(Value::as_str).unwrap_or("");
+            if !tag.contains("§hide§") {
+                return tag.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 pub fn redirect_removed_psiphon(
     outbounds: &mut [Value],
     endpoints: &mut [Value],
@@ -135,11 +152,40 @@ pub fn redirect_removed_psiphon(
             obj.insert("detour".to_string(), Value::String(kept.to_string()));
         }
     };
+    let redirect_handshake = |obj: &mut Map<String, Value>| {
+        let detour = obj
+            .get("handshake_detour")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !removed.contains(detour) {
+            return;
+        }
+        if kept.is_empty() {
+            obj.remove("handshake_detour");
+        } else {
+            obj.insert(
+                "handshake_detour".to_string(),
+                Value::String(kept.to_string()),
+            );
+        }
+    };
     for ob in outbounds.iter_mut() {
         redirect(ob);
+        if let Some(obj) = ob.as_object_mut() {
+            if obj.get("type").and_then(Value::as_str) == Some("masque") {
+                redirect_handshake(obj);
+            }
+        }
     }
     for ep in endpoints.iter_mut() {
         redirect(ep);
+        if let Some(obj) = ep.as_object_mut() {
+            if obj.get("type").and_then(Value::as_str) == Some("warp") {
+                if let Some(masque) = obj.get_mut("masque").and_then(Value::as_object_mut) {
+                    redirect_handshake(masque);
+                }
+            }
+        }
     }
 }
 
@@ -165,6 +211,8 @@ pub fn set_chain_hop(
 
     if hop.mode == CHAIN_MODE_SELECTABLE {
         chain_selectable_hop(&opt.chain_status, hop, &tag, detour, outbounds, endpoints);
+    } else if hop.mode == CHAIN_MODE_PROFILE {
+        chain_profile_hop(opt, &hop.profile, &tag, detour, outbounds, endpoints)?;
     } else {
         add_chain_hop(
             &opt.chain_status,
@@ -190,11 +238,25 @@ pub fn set_chain_hop(
     insert_str_nonempty(&mut resolver, "strategy", strat.as_singbox_str());
     let resolver_val = Value::Object(resolver);
 
+    let directs: HashSet<String> = outbounds
+        .iter()
+        .filter_map(|ob| {
+            let obj = ob.as_object()?;
+            if obj.get("type").and_then(Value::as_str) == Some("direct") {
+                let t = obj.get("tag").and_then(Value::as_str).unwrap_or("");
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+            None
+        })
+        .collect();
+
     for ob in outbounds.iter_mut() {
-        chain_dialer(ob, &tag, &resolver_val);
+        chain_dialer(ob, &tag, &resolver_val, &directs);
     }
     for ep in endpoints.iter_mut() {
-        chain_dialer(ep, &tag, &resolver_val);
+        chain_dialer(ep, &tag, &resolver_val, &directs);
     }
     Ok(OUTBOUND_SELECT_TAG.to_string())
 }
@@ -217,7 +279,7 @@ fn add_chain_hop(
             outbounds.push(chain_psiphon_outbound(tag, status, &hop.psiphon, detour));
             Ok(())
         }
-        CHAIN_MODE_PROFILE => Err(format!("{status}: profile mode is not supported yet")),
+        CHAIN_MODE_PROFILE => Err(format!("{status}: profile mode is not a single hop")),
         other => Err(format!("{status}: unknown mode: {other}")),
     }
 }
@@ -260,7 +322,7 @@ fn chain_selectable_hop(
     }));
 }
 
-fn chain_dialer(item: &mut Value, hop_tag: &str, resolver: &Value) {
+fn chain_dialer(item: &mut Value, hop_tag: &str, resolver: &Value, directs: &HashSet<String>) {
     let Some(obj) = item.as_object_mut() else {
         return;
     };
@@ -269,15 +331,13 @@ fn chain_dialer(item: &mut Value, hop_tag: &str, resolver: &Value) {
         return;
     }
     let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    if !supports_dialer_options(typ) {
+    if typ == "direct" || !supports_dialer_options(typ) {
         return;
     }
-    if obj
-        .get("detour")
-        .and_then(Value::as_str)
-        .is_some_and(|d| !d.is_empty())
-    {
-        return;
+    if let Some(cur_detour) = obj.get("detour").and_then(Value::as_str) {
+        if !cur_detour.is_empty() && !directs.contains(cur_detour) {
+            return;
+        }
     }
     obj.insert("detour".to_string(), Value::String(hop_tag.to_string()));
     let has_resolver = match obj.get("domain_resolver") {
@@ -623,16 +683,21 @@ fn chain_warp_noise(warp: &ChainWarpOptions) -> Option<Value> {
     }
 }
 
+fn is_country_code(region: &str) -> bool {
+    region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase())
+}
+
 fn chain_psiphon_outbound(
     tag: &str,
     chain_status: &str,
     psiphon: &ChainPsiphonOptions,
     detour: &str,
 ) -> Value {
-    let region = if psiphon.region == PSIPHON_REGION_AUTO {
+    let upper_region = psiphon.region.trim().to_ascii_uppercase();
+    let region = if upper_region == PSIPHON_REGION_AUTO || !is_country_code(&upper_region) {
         ""
     } else {
-        psiphon.region.as_str()
+        upper_region.as_str()
     };
     let mut obj = Map::new();
     obj.insert("type".to_string(), Value::String("psiphon".to_string()));
@@ -640,10 +705,47 @@ fn chain_psiphon_outbound(
     insert_str_nonempty(&mut obj, "detour", detour);
     obj.insert("config".to_string(), Value::String("hiddify".to_string()));
     insert_str_nonempty(&mut obj, "egress_region", region);
-    if chain_status == CHAIN_STATUS_UNBLOCKER {
-        if let Some(sc) = chain_psiphon_scanner(chain_status, psiphon.scanner.as_ref()) {
-            obj.insert("scanner".to_string(), sc);
+    let mut scanner = if chain_status == CHAIN_STATUS_UNBLOCKER {
+        chain_psiphon_scanner(chain_status, psiphon.scanner.as_ref())
+    } else {
+        None
+    };
+
+    let mut protocol_mode = psiphon.protocol_mode.trim().to_ascii_lowercase();
+    let mut compartment_id = String::new();
+    if protocol_mode == "inproxy" {
+        if chain_status == CHAIN_STATUS_UNBLOCKER {
+            compartment_id = psiphon.conduit_pairing_id.trim().to_string();
+        } else {
+            protocol_mode.clear();
         }
+    }
+    if protocol_mode == "auto" {
+        protocol_mode.clear();
+    }
+    insert_str_nonempty(&mut obj, "protocol_mode", &protocol_mode);
+    insert_str_nonempty(&mut obj, "inproxy_personal_compartment_id", &compartment_id);
+    insert_str_nonempty(
+        &mut obj,
+        "obfuscated_server_list_root_url",
+        psiphon.osl_root_url.trim(),
+    );
+
+    if psiphon.beast_mode && chain_status == CHAIN_STATUS_UNBLOCKER {
+        let mut sc_map = match scanner {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        if sc_map.get("enabled").and_then(Value::as_bool) != Some(false) {
+            sc_map.insert(
+                "search_timeout".to_string(),
+                Value::String(format_go_duration_secs(-1)),
+            );
+        }
+        scanner = Some(Value::Object(sc_map));
+    }
+    if let Some(sc) = scanner {
+        obj.insert("scanner".to_string(), sc);
     }
     Value::Object(obj)
 }

@@ -146,6 +146,10 @@ message OutboundInfo {
   string insecure_reason = 28; // why is_secure is false: plaintext, no_cipher, weak_cipher or tls_insecure (sing-box C.Insecure*); empty for a secure proxy or a group
   bool deep_search_available = 29; // its search for a way through (WARP endpoint, Psiphon CDN edge) found nothing in its time; StartDeepSearch searches on, for hours maybe
   repeated ServerUpgrade needs_upgrade = 30; // the compatibility paths it takes whose warning has started: its server needs an upgrade before they are removed
+  int64 last_use = 31; // when the user last picked it in a selector (SelectOutbound), in this run or an earlier one, in Unix milliseconds; 0 never. Kept by what it connects to, like its speeds, until ClearUsedMarks; a group never has one
+  optional IpInfo server_ipinfo = 32; // where its server is, the address it connects to: its entry; ipinfo is its exit. Unset until looked up, and for a group or a proxy without a single server
+  bool upload_queued = 33; // an upload test of it waits for its turn: for a free slot (a few run at once) or for its download test to end; upload_testing once it runs
+  bool download_queued = 34; // a download test of it waits for its turn, as upload_queued
 }
 
 // ServerUpgrade is a compatibility path (hiddify-sing-box hiddify/sunset) that a proxy takes because
@@ -371,6 +375,7 @@ enum LogType {
   CORE = 0;
   SERVICE = 1;
   CONFIG = 2;
+  SINGBOX = 3; // a line of sing-box itself (connections, DNS, routing), with its own level
 }
 message LogMessage {
   LogLevel level = 1;
@@ -498,6 +503,21 @@ message FetchUrlRequest {
   int32 timeout_ms = 3;
   // Sent with the request as they are, such as the device id (x-hwid) a panel limits devices by.
   repeated HttpHeader headers = 4;
+  // A GitHub proxy (a mirror that takes the whole GitHub URL after its own address,
+  // https://mirror.example/https://raw.githubusercontent.com/...); empty for none. The last way for
+  // a URL on GitHub, see FetchUrl.
+  string github_proxy = 5;
+  // The running connection's local SOCKS5 port, socks5://user:password@127.0.0.1:port (the user
+  // info only when the port asks for it); empty when not connected. The first way when given: the
+  // download goes where the user's other apps go, and the name is looked up by the connection, not
+  // by this device. Proxy and system proxy mode; in VPN mode, vpn instead.
+  string proxy = 6;
+  // The running connection is a VPN of this device; false when not connected. The first way then
+  // goes through it without a local port: through its engine when that runs in this process
+  // (Android, which leaves the app out of its own VPN), else directly, the VPN carrying the
+  // connection, with the name looked up by a DNS query sent into the VPN (the connection's DNS,
+  // not the device's).
+  bool vpn = 7;
 }
 
 message HttpHeader {
@@ -537,6 +557,10 @@ message FetchUrlResponse {
   FetchUrlError error = 4;
   // the error in technical words, without the URL (it carries the user's token)
   string error_detail = 5;
+  // How the body came: "direct", "fragment" (directly, with the TLS ClientHello fragmented),
+  // "jsdelivr" or "github-proxy"; empty on an error. After more than one way, the error is that of
+  // the direct download and error_detail tells every way tried.
+  string via = 6;
 }
 
 message ServiceCheckRequest {
@@ -565,7 +589,7 @@ enum ServiceStatus {
 }
 
 message ServiceCheckResult {
-  string id = 1; // chatgpt, claude, gemini, grok, copilot, antigravity, netflix, youtube_premium, spotify, prime_video, tiktok, google_search, wikipedia_editing, steam, ip_type
+  string id = 1; // chatgpt, claude, gemini, grok, copilot, antigravity, notebooklm, qwen, meta_ai, netflix, youtube_premium, youtube_music, spotify, prime_video, tiktok, google_search, wikipedia_editing, steam, playstation, ip_type
   ServiceCategory category = 2;
   ServiceStatus status = 3;
   string region = 4; // the country the service places the proxy in, ISO 3166 alpha-2 upper case; empty when unknown
@@ -618,4 +642,210 @@ message ServiceCheckAddress {
   bool mobile = 16;
   int32 risk_score = 17; // 0 to 100
   string source = 18; // who told: ipquery.io, or cloudflare.com, which tells only the country
+}
+
+// One check of NetworkCheck.
+enum NetworkCheckId {
+  // a plain HTTP request that the server answers with 204; another answer is a login page or a filter
+  NETWORK_CHECK_HTTP = 0;
+  // a name looked up with the device's own DNS servers, the way DNS tunnels reach their server
+  NETWORK_CHECK_SYSTEM_DNS = 1;
+  // a name looked up over UDP port 53 at public resolvers; an answer in 10.10.34.0/24 was injected
+  NETWORK_CHECK_UDP_DNS = 2;
+  // a TLS handshake, with the ClientHello of Chrome, to a few well known sites
+  NETWORK_CHECK_TLS = 3;
+  // a QUIC handshake (UDP) to a few well known sites
+  NETWORK_CHECK_QUIC = 4;
+  // a TCP connection to public IPv6 addresses
+  NETWORK_CHECK_IPV6 = 5;
+}
+
+enum NetworkCheckStatus {
+  NETWORK_CHECK_STATUS_CHECKING = 0;
+  // every target answered as it should
+  NETWORK_CHECK_STATUS_OK = 1;
+  // some targets answered as they should, or some answered in a wrong way (a login page, an
+  // injected DNS answer, a certificate that is not the site's)
+  NETWORK_CHECK_STATUS_PARTIAL = 2;
+  // no target answered
+  NETWORK_CHECK_STATUS_FAILED = 3;
+}
+
+// What NetworkCheck found can get out, from the checks that passed.
+enum NetworkSuggestion {
+  // the checks are still running
+  NETWORK_SUGGESTION_UNKNOWN = 0;
+  // TLS reaches every site: the network does not look filtered, any protocol should work
+  NETWORK_SUGGESTION_OPEN = 1;
+  // TLS reaches some sites: proxies over TLS (REALITY, a CDN, a fragmented ClientHello) should work
+  NETWORK_SUGGESTION_TLS = 2;
+  // no TLS, but QUIC passes: protocols over UDP (Hysteria2, TUIC, WireGuard, WARP) may work
+  NETWORK_SUGGESTION_UDP = 3;
+  // only DNS gets out: a DNS tunnel (DNSTT, MasterDNS, Soar) is what is left
+  NETWORK_SUGGESTION_DNS_TUNNEL = 4;
+  // plain HTTP gets a page of the network instead: sign in to the network (a hotel's Wi-Fi) first
+  NETWORK_SUGGESTION_CAPTIVE = 5;
+  // nothing got through: the device is offline, or the network blocks everything
+  NETWORK_SUGGESTION_OFFLINE = 6;
+  // plain HTTP passes but TLS and QUIC do not: proxies without TLS (VMess or VLESS over WebSocket
+  // or HTTP on port 80, maybe behind a CDN) may work
+  NETWORK_SUGGESTION_PLAIN = 7;
+}
+
+// One server a check tried.
+message NetworkCheckTarget {
+  string name = 1; // www.google.com, 1.1.1.1
+  // OK, PARTIAL (it answered in a wrong way) or FAILED; CHECKING until it answers
+  NetworkCheckStatus status = 2;
+  int64 duration_ms = 3;
+  string detail = 4; // in technical English: the error, or what was wrong with the answer
+}
+
+message NetworkCheckResult {
+  NetworkCheckId id = 1;
+  NetworkCheckStatus status = 2;
+  repeated NetworkCheckTarget targets = 3;
+}
+
+message NetworkCheckReport {
+  repeated NetworkCheckResult results = 1; // every check, in a fixed order, checking until it answers
+  bool done = 2;
+  NetworkSuggestion suggestion = 3; // UNKNOWN until done
+}
+
+// What FilternetReport measures and how it writes the report.
+message FilternetReportRequest {
+  string lang = 1; // the report's first language: fa or en (it has both and a switch)
+  // the probes and speed test servers of a region: ir, cn, ru or global; another is global
+  string region = 2;
+  bool quick = 3; // a shorter speed test and no cloud provider checks
+}
+
+// The progress of FilternetReport; the last one has done and the report.
+message FilternetReportEvent {
+  string stage = 1; // region, probes, speedtest, analyze, done
+  int32 percent = 2; // 0 to 100
+  string detail = 3; // in technical English: what runs now
+  bool done = 4;
+  bytes html = 5; // with done: the whole report, one offline HTML page
+}
+
+// A connection the core carries, as the route sees it. Sizes are in bytes.
+message Connection {
+  string id = 1;
+  string network = 2; // tcp or udp
+  string inbound = 3; // the inbound's tag: tun-in, mixed-in
+  string inbound_type = 4; // tun, mixed
+  string source = 5; // ip:port of the program, as the inbound saw it
+  string destination = 6; // ip:port (or domain:port) the route dialed
+  string host = 7; // the domain: sniffed, mapped back from a fake IP, or the destination's; empty when only an address is known
+  string protocol = 8; // what the sniffer found: tls, http, quic, dns, bittorrent; empty when nothing
+  string process = 9; // the program: its path (Windows, Linux, macOS) or package name (Android); empty unless find-process is on
+  string rule = 10; // the route rule that chose the outbound, "rule => action"; empty when none matched and the final outbound took it
+  repeated string chain = 11; // the outbound the route chose, then what each group in it selected, down to the one that dials
+  int64 upload = 12;
+  int64 download = 13;
+  int64 upload_speed = 14; // bytes per second since the previous list
+  int64 download_speed = 15;
+  int64 started_at = 16; // unix milliseconds
+}
+
+message ConnectionsRequest {
+  int32 interval_ms = 1; // how often the list comes; 1000 when 0, at least 500
+}
+
+// Every connection the core carries now, sent again at each interval.
+message ConnectionList {
+  repeated Connection connections = 1;
+  int64 upload_total = 2; // bytes, since the core started
+  int64 download_total = 3;
+  bool find_process = 4; // whether the core looks for the program of each connection (find-process)
+}
+
+message CloseConnectionRequest {
+  string id = 1; // the connection to close; empty with all
+  bool all = 2; // close every connection
+}
+
+// Where a connection to a domain or an address would go, without opening it.
+message RouteTestRequest {
+  string target = 1; // a domain, an IP address, host:port or a URL
+  uint32 port = 2; // the destination port when the target has none; 443 when 0
+  string network = 3; // tcp or udp; tcp when empty
+  // the program the connection comes from, for the rules by app: a process name or path (chrome,
+  // chrome.exe, /usr/bin/firefox) or an Android package name (com.android.chrome); none when empty
+  string process = 4;
+}
+
+message RouteTestDnsRule {
+  int32 index = 1; // its index in the DNS rules
+  string rule = 2;
+  string action = 3;
+}
+
+message RouteTestDnsServer {
+  string tag = 1;
+  string type = 2; // udp, https, fakeip, hosts...
+}
+
+message RouteTestResponse {
+  string domain = 1; // the domain tested; empty for an address
+  string destination = 2; // host:port the route was asked for
+  string inbound = 3; // the inbound the test came in on, as a program's connection does: the TUN when there is one, else the local proxy
+  repeated string addresses = 4; // what DNS answered for the domain (a fake IP with fake DNS on)
+  string dns_error = 5; // why DNS answered nothing
+  repeated RouteTestDnsRule dns_rules = 6; // the DNS rules that matched, for the query and any resolve rule of the route
+  repeated RouteTestDnsServer dns_servers = 7; // the DNS servers asked
+  int32 rule_index = 8; // the route rule that decided, -1 when none matched (the final outbound)
+  string rule = 9;
+  string action = 10; // route(select), reject, hijack-dns...
+  string outbound = 11; // the outbound the route chose; empty for a reject or a DNS hijack
+  repeated string chain = 12; // the outbound, then what each group in it selects now
+  string error = 13; // why such a connection would fail (rejected, no such outbound), or why the test could not run
+}
+
+// A command for the running app, from the command line (HiddifyCli app <command> [args]).
+message AppControlRequest {
+  string id = 1; // set by the core, to match the reply
+  // status, connect, disconnect, toggle, profiles, profile <name or id>, proxies, proxy <name>,
+  // mode <proxy|system-proxy|vpn>
+  string command = 2;
+  repeated string args = 3;
+}
+
+// The app's answer to an AppControlRequest.
+message AppControlResponse {
+  string id = 1; // the request's id
+  bool ok = 2;
+  string message = 3; // what to print, for a person
+}
+
+message DownloadFileRequest {
+  // http or https
+  string url = 1;
+  // Where the file is written, its folder made if needed; a file there is replaced, and a partial
+  // one is removed when the download fails.
+  string path = 2;
+  string user_agent = 3;
+  // as in FetchUrlRequest
+  string github_proxy = 4;
+  // as in FetchUrlRequest
+  string proxy = 5;
+  // as in FetchUrlRequest
+  bool vpn = 6;
+}
+
+// The progress of a download; the last one has done set.
+message DownloadFileProgress {
+  int64 received = 1;
+  // the size the server announced; -1 when it gave none
+  int64 total = 2;
+  bool done = 3;
+  // with done: why no way gave the file (see FetchUrlResponse.error and error_detail)
+  FetchUrlError error = 4;
+  string error_detail = 5;
+  // with done: the HTTP status of the answer used; the file is written only for a 2xx
+  int32 status_code = 6;
+  // with done: how the file came, as FetchUrlResponse.via
+  string via = 7;
 }

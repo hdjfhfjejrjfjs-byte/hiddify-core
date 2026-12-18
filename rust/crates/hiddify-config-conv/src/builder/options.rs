@@ -20,6 +20,16 @@ pub const DNS_TRICKS_DIRECT_TAG: &str = "dns-trick-direct";
 pub const DNS_MULTI_DIRECT_TAG: &str = "dns-direct-group";
 pub const DNS_MULTI_REMOTE_TAG: &str = "dns-remote-group";
 pub const DNS_REMOTE_VIA_PROFILE_TAG: &str = "dns-remote-via-profile";
+pub const DNS_TAILNET_TAG: &str = "dns-tailnet";
+
+pub const FAKE_IP_RANGES: &[&str] = &["198.18.0.0/15", "fc00::/18"];
+pub const TUN_ADDRESSES: &[&str] = &["172.19.0.1/28", "fdfe:dcba:9876::1/126"];
+pub const VIRTUAL_NETWORK_PREFIXES: &[&str] = &["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+pub const TAILNET_DOMAIN_SUFFIX: &[&str] = &["ts.net"];
+
+pub fn tun_dns_address() -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new(172, 19, 0, 2)
+}
 
 pub const OUTBOUND_DIRECT_TAG: &str = "direct §hide§";
 pub const OUTBOUND_BYPASS_TAG: &str = "bypass §hide§";
@@ -34,6 +44,7 @@ pub const INBOUND_LAN_SHARING_TAG: &str = "lan-sharing-in";
 pub const INBOUND_TPROXY: &str = "tproxy-in";
 pub const INBOUND_REDIRECT: &str = "redirect-in";
 pub const INBOUND_DIRECT_TAG: &str = "dns-in";
+pub const INBOUND_APP_TAG: &str = "app-in";
 
 pub const OUTBOUND_WARP_CONFIG_DETOUR: &str = OUTBOUND_DIRECT_FRAGMENT_TAG;
 
@@ -78,6 +89,48 @@ pub fn starts_on_balance(mode: &str) -> bool {
 
 pub fn measures_jitter(mode: &str) -> bool {
     matches!(mode, DEFAULT_PROXY_GAMING | DEFAULT_PROXY_STREAMING)
+}
+
+pub const DEFAULT_TRANSFER_CHECK_ENDPOINT: &str = "https://speed.cloudflare.com";
+const TRANSFER_CHECK_CANDIDATES: i32 = 4;
+const TRANSFER_CHECK_TIMEOUT_SECS: i64 = 10;
+
+/// Mirrors `transferCheck` in `v2/config/auto_mode.go`.
+pub fn transfer_check_value(setting: &TransferCheckOptions) -> Option<Value> {
+    if !setting.enable || (setting.upload_bytes <= 0 && setting.download_bytes <= 0) {
+        return None;
+    }
+    let mut endpoints = Vec::with_capacity(setting.endpoints.len());
+    for raw in &setting.endpoints {
+        let ep = raw.trim();
+        if let Ok(parsed) = url::Url::parse(ep) {
+            if matches!(parsed.scheme(), "https" | "http")
+                && parsed.host_str().is_some_and(|h| !h.is_empty())
+            {
+                endpoints.push(ep.to_string());
+            }
+        }
+    }
+    if endpoints.is_empty() {
+        endpoints.push(DEFAULT_TRANSFER_CHECK_ENDPOINT.to_string());
+    }
+    let mut obj = Map::new();
+    obj.insert("endpoints".to_string(), serde_json::json!(endpoints));
+    insert_i64_nonzero(&mut obj, "upload_bytes", setting.upload_bytes.max(0) as i64);
+    insert_i64_nonzero(
+        &mut obj,
+        "download_bytes",
+        setting.download_bytes.max(0) as i64,
+    );
+    obj.insert(
+        "candidates".to_string(),
+        Value::from(TRANSFER_CHECK_CANDIDATES),
+    );
+    obj.insert(
+        "timeout".to_string(),
+        Value::String(format_go_duration_secs(TRANSFER_CHECK_TIMEOUT_SECS)),
+    );
+    Some(Value::Object(obj))
 }
 
 /// Normalizes a subscription's `balancer-strategy` (`v2/config/auto_mode.go:subscriptionStrategy`
@@ -299,6 +352,8 @@ pub struct HiddifyOptions {
     pub clash_api_port: u16,
     #[serde(default, rename = "web-secret")]
     pub clash_api_secret: String,
+    #[serde(default, rename = "find-process")]
+    pub find_process: bool,
     #[serde(default, rename = "region")]
     pub region: String,
     #[serde(default, rename = "block-ads")]
@@ -313,6 +368,8 @@ pub struct HiddifyOptions {
     pub keep_top: i32,
     #[serde(default, rename = "keep-top-quick")]
     pub keep_top_quick: bool,
+    #[serde(default, rename = "keep-top-first-found")]
+    pub keep_top_first_found: bool,
     #[serde(default, rename = "keep-top-batch")]
     pub keep_top_batch: i32,
     #[serde(default, rename = "keep-top-countries")]
@@ -387,16 +444,26 @@ pub struct HiddifyOptions {
     pub local_proxy_auth: bool,
     #[serde(default, rename = "local-proxy-in-vpn")]
     pub local_proxy_in_vpn: bool,
+    #[serde(default, rename = "app-proxy-port")]
+    pub app_proxy_port: u16,
+    #[serde(default, rename = "app-proxy-secret")]
+    pub app_proxy_secret: String,
     #[serde(default, rename = "mtu")]
     pub mtu: u32,
     #[serde(default, rename = "strict-route")]
     pub strict_route: bool,
+    #[serde(default, rename = "route-exclude-address")]
+    pub route_exclude_address: Vec<String>,
     #[serde(default, rename = "tun-implementation")]
     pub tun_stack: String,
     #[serde(default, rename = "auto-redirect")]
     pub auto_redirect: bool,
+    #[serde(default, rename = "tun-exclude-virtual-networks")]
+    pub tun_exclude_virtual_networks: bool,
     #[serde(default, rename = "router-mode")]
     pub router_mode: bool,
+    #[serde(default, rename = "kill-switch")]
+    pub kill_switch: bool,
 
     // Flattened URLTestOptions
     #[serde(default, rename = "connection-test-url")]
@@ -407,6 +474,8 @@ pub struct HiddifyOptions {
     pub url_test_interval: i64,
     #[serde(default, rename = "ipinfo-url")]
     pub ipinfo_url: String,
+    #[serde(default, rename = "transfer-check")]
+    pub transfer_check: TransferCheckOptions,
 
     // Flattened RouteOptions
     #[serde(default = "default_true", rename = "resolve-destination")]
@@ -417,8 +486,16 @@ pub struct HiddifyOptions {
     pub bypass_lan: bool,
     #[serde(default, rename = "allow-connection-from-lan")]
     pub allow_connection_from_lan: bool,
+    #[serde(default, rename = "lan-sharing-allowed-ips")]
+    pub lan_sharing_allowed_ips: Vec<String>,
+    #[serde(default, rename = "lan-sharing-trusted-wifi")]
+    pub lan_sharing_trusted_wifi: Vec<String>,
+    #[serde(default, rename = "lan-sharing-trust-wired")]
+    pub lan_sharing_trust_wired: bool,
     #[serde(default, rename = "block-quic")]
     pub block_quic: bool,
+    #[serde(default, rename = "unowned-tun")]
+    pub unowned_tun: String,
     #[serde(default, rename = "blocklist")]
     pub blocklist: Option<Value>,
 
@@ -479,6 +556,8 @@ impl HiddifyOptions {
                 mixed_sni_case: false,
                 enable_padding: false,
                 padding_size: "1200-1500".to_string(),
+                spoof_method: "wrong-sequence".to_string(),
+                ..TLSTricks::default()
             },
             use_xray_core_when_possible: false,
             ..Self::default()
@@ -547,6 +626,18 @@ fn prune_null_fields(val: &mut Value, is_root: bool) {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TransferCheckOptions {
+    #[serde(default, rename = "enable")]
+    pub enable: bool,
+    #[serde(default, rename = "upload-bytes")]
+    pub upload_bytes: i32,
+    #[serde(default, rename = "download-bytes")]
+    pub download_bytes: i32,
+    #[serde(default, rename = "endpoints")]
+    pub endpoints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TLSTricks {
     #[serde(default, rename = "enable-fragment")]
     pub enable_fragment: bool,
@@ -560,6 +651,12 @@ pub struct TLSTricks {
     pub enable_padding: bool,
     #[serde(default, rename = "padding-size")]
     pub padding_size: String,
+    #[serde(default, rename = "spoof-sni")]
+    pub spoof_sni: String,
+    #[serde(default, rename = "spoof-method")]
+    pub spoof_method: String,
+    #[serde(default, rename = "spoof-ttl")]
+    pub spoof_ttl: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -720,8 +817,14 @@ pub struct ChainWarpAwgOptions {
 pub struct ChainPsiphonOptions {
     #[serde(default, rename = "region")]
     pub region: String,
+    #[serde(default, rename = "protocol-mode")]
+    pub protocol_mode: String,
     #[serde(default, rename = "conduit-pairing-id")]
     pub conduit_pairing_id: String,
+    #[serde(default, rename = "osl-root-url")]
+    pub osl_root_url: String,
+    #[serde(default, rename = "beast-mode")]
+    pub beast_mode: bool,
     #[serde(default, rename = "scanner")]
     pub scanner: Option<ChainPsiphonScannerOptions>,
 }
@@ -754,6 +857,10 @@ pub struct ChainPsiphonScannerOptions {
 pub struct ChainProfileOptions {
     #[serde(default, rename = "id")]
     pub id: Option<String>,
+    #[serde(default, rename = "content")]
+    pub content: String,
+    #[serde(default, rename = "path")]
+    pub path: String,
 }
 
 /// Platform & runtime environment injected by caller (or detected on host).
@@ -768,6 +875,8 @@ pub struct BuildContext {
     pub host_has_ipv4: bool,
     #[serde(default = "default_true")]
     pub ipv6_supported: bool,
+    #[serde(default = "default_true")]
+    pub host_has_ipv6: bool,
     #[serde(default)]
     pub auto_redirect_available: bool,
     #[serde(default)]
@@ -822,6 +931,7 @@ impl Default for BuildContext {
             is_admin: false,
             host_has_ipv4: true,
             ipv6_supported: true,
+            host_has_ipv6: true,
             auto_redirect_available: false,
             system_tls_engine: String::new(),
             clash_api_secret: None,
