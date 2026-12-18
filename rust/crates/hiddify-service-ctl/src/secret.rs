@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub const MIN_SECRET_LENGTH: usize = 32;
 pub const MAX_VPN_RESOURCES_BYTES: usize = 32 * 1024 * 1024;
+pub const LINUX_CONTROL_DATA_DIR: &str = "/var/lib/hiddify-admin-bgservice";
 const CONTROL_SECRET_FILE: &str = "control.secret";
 const BUILD_STAMP_FILE: &str = "build.id";
 
@@ -103,7 +104,7 @@ pub fn control_data_dir() -> PathBuf {
             .unwrap_or_else(|| r"C:\ProgramData".to_string());
         PathBuf::from(base).join("Hiddify").join("AdminBgService")
     } else {
-        PathBuf::from("/var/lib/hiddify-admin-bgservice")
+        PathBuf::from(LINUX_CONTROL_DATA_DIR)
     }
 }
 
@@ -180,6 +181,157 @@ pub fn load_control_secret() -> Result<String, String> {
     String::from_utf8(raw).map_err(|e| e.to_string())
 }
 
+pub fn prepare_service_directory(dir: &Path, action: &str) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        if dir == Path::new(LINUX_CONTROL_DATA_DIR) && matches!(action, "install" | "run" | "") {
+            return prepare_control_directory(dir, 0);
+        }
+    }
+    let _ = action;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())
+}
+
+fn write_build_stamp(path: &Path, data: &[u8]) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        if path.parent() == Some(Path::new(LINUX_CONTROL_DATA_DIR)) {
+            return write_public_build_stamp(path, data);
+        }
+    }
+    fs::write(path, data).map_err(|e| e.to_string())
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+const fn open_dir_nofollow_flags() -> i32 {
+    #[cfg(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))]
+    {
+        0x4000 | 0x8000
+    }
+    #[cfg(not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )))]
+    {
+        0x10000 | 0x20000
+    }
+}
+
+#[cfg(all(target_vendor = "apple", test))]
+const fn open_dir_nofollow_flags() -> i32 {
+    0x0010_0000 | 0x0000_0100
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    all(target_vendor = "apple", test)
+))]
+fn prepare_control_directory(dir: &Path, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    match fs::DirBuilder::new().mode(0o711).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(open_dir_nofollow_flags())
+        .open(dir)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "unsafe service directory {}: not a directory",
+            dir.display()
+        ));
+    }
+    let mode = meta.permissions().mode();
+    if meta.uid() != uid || (mode & 0o022) != 0 {
+        return Err(format!(
+            "unsafe service directory {}: expected owner UID {} and no group or other write access",
+            dir.display(),
+            uid
+        ));
+    }
+    if (mode & 0o711) == 0o711 {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode((mode & 0o7777) | 0o711))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(any(
+    all(target_os = "linux", not(target_os = "android")),
+    all(target_vendor = "apple", test)
+))]
+fn write_public_build_stamp(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    struct TempFileGuard {
+        path: Option<PathBuf>,
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(tmp) = self.path.take() {
+                let _ = fs::remove_file(tmp);
+            }
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut created = None;
+    for _ in 0..16 {
+        let mut rnd = [0u8; 8];
+        fill_os_random(&mut rnd)?;
+        let candidate = parent.join(format!(".build.id-{:016x}", u64::from_ne_bytes(rnd)));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((file, candidate));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let Some((mut file, tmp_path)) = created else {
+        return Err("could not allocate temporary build stamp file".to_string());
+    };
+    let mut guard = TempFileGuard {
+        path: Some(tmp_path.clone()),
+    };
+    file.write_all(data).map_err(|e| e.to_string())?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+    guard.path = None;
+    Ok(())
+}
+
 pub fn write_running_binary_stamp(build_id: &str) -> Result<(), String> {
     let id = build_id.trim();
     if id.is_empty() || id == "unset" {
@@ -187,9 +339,9 @@ pub fn write_running_binary_stamp(build_id: &str) -> Result<(), String> {
     }
     let stamp = build_stamp_path();
     if let Some(parent) = stamp.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        prepare_service_directory(parent, "run")?;
     }
-    fs::write(&stamp, format!("{id}\n")).map_err(|e| e.to_string())
+    write_build_stamp(&stamp, format!("{id}\n").as_bytes())
 }
 
 pub fn read_binary_stamp() -> Result<String, String> {
@@ -451,4 +603,117 @@ fn restrict_secret_file(path: &Path, owner: &str) -> Result<(), String> {
 #[cfg(not(any(unix, target_os = "windows")))]
 fn restrict_secret_file(_path: &Path, _owner: &str) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "linux", not(target_os = "android")),
+        target_vendor = "apple"
+    )
+))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn current_euid() -> u32 {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn test_prepare_control_directory_upgrades_0700_and_preserves_children() {
+        let base = env::temp_dir().join(format!("hiddify-svc-dir-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("service");
+        let child = dir.join("base");
+        fs::create_dir_all(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let uid = current_euid();
+        prepare_control_directory(&dir, uid).unwrap();
+        assert_eq!(mode_of(&dir), 0o711);
+        prepare_control_directory(&dir, uid).unwrap();
+        assert_eq!(mode_of(&dir), 0o711);
+        assert_eq!(mode_of(&child), 0o700);
+
+        let fresh = base.join("fresh");
+        prepare_control_directory(&fresh, uid).unwrap();
+        assert_eq!(mode_of(&fresh), 0o711);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_prepare_control_directory_rejects_unsafe_paths() {
+        let base = env::temp_dir().join(format!("hiddify-svc-dir-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("real");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = current_euid();
+
+        let link = base.join("link");
+        symlink(&dir, &link).unwrap();
+        assert!(prepare_control_directory(&link, uid).is_err());
+
+        let file = base.join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(prepare_control_directory(&file, uid).is_err());
+
+        assert!(prepare_control_directory(&dir, uid.wrapping_add(1)).is_err());
+        assert_eq!(mode_of(&dir), 0o700);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(prepare_control_directory(&dir, uid).is_err());
+        assert_eq!(mode_of(&dir), 0o770);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o702)).unwrap();
+        assert!(prepare_control_directory(&dir, uid).is_err());
+        assert_eq!(mode_of(&dir), 0o702);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_configured_service_directory_keeps_its_mode() {
+        let dir = env::temp_dir().join(format!("hiddify-svc-dir-custom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        prepare_service_directory(&dir, "install").unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_public_build_stamp_replaces_symlink_atomically() {
+        let base = env::temp_dir().join(format!("hiddify-stamp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("private");
+        fs::write(&target, b"private").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let stamp = base.join("build.id");
+        symlink(&target, &stamp).unwrap();
+        write_public_build_stamp(&stamp, b"new\n").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"private");
+        assert_eq!(mode_of(&target), 0o600);
+        assert_eq!(fs::read(&stamp).unwrap(), b"new\n");
+        assert_eq!(mode_of(&stamp), 0o644);
+        assert!(!fs::symlink_metadata(&stamp).unwrap().file_type().is_symlink());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

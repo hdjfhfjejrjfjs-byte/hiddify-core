@@ -299,6 +299,7 @@ struct CachedJvm {
     vm: *mut JavaVM,
     bridge_cls: jclass,
     m_under_ne: jmethodID,
+    m_under_app_store: Option<jmethodID>,
     m_include_all: jmethodID,
     m_use_auto_ctrl: jmethodID,
     m_auto_ctrl: jmethodID,
@@ -421,7 +422,8 @@ unsafe fn find_static_method(
 ) -> Option<jmethodID> {
     let get_m = (**env).GetStaticMethodID?;
     let id = get_m(env, cls, name.as_ptr() as *const c_char, sig.as_ptr() as *const c_char);
-    if id.is_null() || clear_exception_if_any(env) {
+    let had_exc = clear_exception_if_any(env);
+    if id.is_null() || had_exc {
         None
     } else {
         Some(id)
@@ -480,11 +482,13 @@ unsafe fn init_jvm_cache(vm: *mut JavaVM, env: *mut JNIEnv) -> bool {
     let Some(m_read_wifi) = find_static_method(env, bridge_cls, b"cbReadWifiStateJson\0", b"(Ljava/lang/Object;)Ljava/lang/String;\0") else { return false; };
     let Some(m_send_notif) = find_static_method(env, bridge_cls, b"cbSendNotification\0", b"(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;\0") else { return false; };
     let Some(m_on_stopped) = find_static_method(env, bridge_cls, b"cbOnCoreStopped\0", b"(Ljava/lang/Object;ILjava/lang/String;)V\0") else { return false; };
+    let m_under_app_store = find_static_method(env, bridge_cls, b"cbUnderAppStore\0", b"(Ljava/lang/Object;)Z\0");
 
     let _ = JVM_CACHE.set(CachedJvm {
         vm,
         bridge_cls,
         m_under_ne,
+        m_under_app_store,
         m_include_all,
         m_use_auto_ctrl,
         m_auto_ctrl,
@@ -561,6 +565,24 @@ unsafe fn call_bridge_str_result(raw: String) -> io::Result<String> {
 impl PlatformInterface for AndroidJniPlatform {
     fn under_network_extension(&self) -> bool {
         unsafe { call_bridge_bool(|j| j.m_under_ne, self.plat_ref.0, false) }
+    }
+
+    fn under_app_store(&self) -> bool {
+        unsafe {
+            with_jni_env(|env, jvm| {
+                let method = jvm.m_under_app_store?;
+                let call_b = (**env).CallStaticBooleanMethodA?;
+                let args = [JValue { l: self.plat_ref.0 }];
+                let res = call_b(env, jvm.bridge_cls, method, args.as_ptr());
+                if clear_exception_if_any(env) {
+                    Some(false)
+                } else {
+                    Some(res != JNI_FALSE)
+                }
+            })
+            .flatten()
+            .unwrap_or(false)
+        }
     }
 
     fn include_all_networks(&self) -> bool {
@@ -1154,4 +1176,58 @@ pub unsafe extern "system" fn Java_com_hiddify_core_mobile_NativeBridge_nativeVe
     _cls: jclass,
 ) -> jstring {
     str_to_jstring(env, libbox::version())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    static EXCEPTION_PENDING: AtomicBool = AtomicBool::new(false);
+    static EXCEPTION_CLEARED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn fake_get_method_missing(
+        _env: *mut JNIEnv,
+        _cls: jclass,
+        _name: *const c_char,
+        _sig: *const c_char,
+    ) -> jmethodID {
+        EXCEPTION_PENDING.store(true, Ordering::SeqCst);
+        ptr::null_mut()
+    }
+
+    unsafe extern "system" fn fake_exception_occurred(_env: *mut JNIEnv) -> jthrowable {
+        if EXCEPTION_PENDING.load(Ordering::SeqCst) {
+            1usize as jthrowable
+        } else {
+            ptr::null_mut()
+        }
+    }
+
+    unsafe extern "system" fn fake_exception_clear(_env: *mut JNIEnv) {
+        EXCEPTION_PENDING.store(false, Ordering::SeqCst);
+        EXCEPTION_CLEARED.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_find_static_method_clears_exception_on_null() {
+        EXCEPTION_PENDING.store(false, Ordering::SeqCst);
+        EXCEPTION_CLEARED.store(false, Ordering::SeqCst);
+        let mut iface: JNINativeInterface = unsafe { std::mem::zeroed() };
+        iface.GetStaticMethodID = Some(fake_get_method_missing);
+        iface.ExceptionOccurred = Some(fake_exception_occurred);
+        iface.ExceptionClear = Some(fake_exception_clear);
+        let mut env: JNIEnv = &iface;
+        let found = unsafe {
+            find_static_method(
+                &mut env,
+                ptr::null_mut(),
+                b"cbUnderAppStore\0",
+                b"(Ljava/lang/Object;)Z\0",
+            )
+        };
+        assert!(found.is_none());
+        assert!(EXCEPTION_CLEARED.load(Ordering::SeqCst));
+        assert!(!EXCEPTION_PENDING.load(Ordering::SeqCst));
+    }
 }

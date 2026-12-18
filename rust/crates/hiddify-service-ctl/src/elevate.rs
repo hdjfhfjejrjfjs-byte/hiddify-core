@@ -196,6 +196,29 @@ pub fn execute_cmd(executable_path: &str, _background: bool, args: &[&str]) -> R
     Ok(String::new())
 }
 
+#[cfg(any(all(target_os = "linux", not(target_os = "android")), test))]
+fn linux_elevation_candidates(
+    passwordless_sudo: bool,
+) -> &'static [(&'static str, &'static [&'static str])] {
+    if passwordless_sudo {
+        &[("sudo", &["-n"])]
+    } else {
+        &[("pkexec", &[]), ("sudo", &["-n"])]
+    }
+}
+
+#[cfg(any(all(target_os = "linux", not(target_os = "android")), test))]
+fn probe_passwordless_sudo(program: &str) -> bool {
+    std::process::Command::new(program)
+        .args(["-n", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false)
+}
+
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 pub fn execute_cmd(executable_path: &str, background: bool, args: &[&str]) -> Result<String, String> {
     let cwd = Path::new(executable_path)
@@ -211,13 +234,10 @@ pub fn execute_cmd(executable_path: &str, background: bool, args: &[&str]) -> Re
         }
     }
 
-    let candidates: [(&str, &[&str]); 2] = [
-        ("pkexec", &[]),
-        ("sudo", &["-n"]),
-    ];
+    let candidates = linux_elevation_candidates(probe_passwordless_sudo("sudo"));
 
     let mut last_err = String::from("elevation failed");
-    for (prog, prefix) in candidates {
+    for &(prog, prefix) in candidates {
         let mut cmd = Command::new(prog);
         cmd.args(prefix).arg(&exe).args(args);
         cmd.current_dir(cwd);
@@ -253,4 +273,45 @@ pub fn execute_cmd(executable_path: &str, background: bool, args: &[&str]) -> Re
 #[cfg(not(any(target_os = "windows", all(target_os = "linux", not(target_os = "android")))))]
 pub fn execute_cmd(_executable_path: &str, _background: bool, _args: &[&str]) -> Result<String, String> {
     Err(format!("not supported on {}", env::consts::OS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_linux_elevation_candidates_prefers_passwordless_sudo() {
+        assert_eq!(linux_elevation_candidates(true), &[("sudo", &["-n"][..])]);
+        assert_eq!(
+            linux_elevation_candidates(false),
+            &[("pkexec", &[][..]), ("sudo", &["-n"][..])]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_probe_passwordless_sudo_checks_args_and_status() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("hiddify-sudo-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok_script = dir.join("sudo-ok");
+        fs::write(&ok_script, "#!/bin/sh\n[ \"$1\" = \"-n\" ] && [ \"$2\" = \"true\" ]\n").unwrap();
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fail_script = dir.join("sudo-fail");
+        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(probe_passwordless_sudo(ok_script.to_str().unwrap()));
+        assert!(!probe_passwordless_sudo(fail_script.to_str().unwrap()));
+        assert!(!probe_passwordless_sudo(
+            dir.join("missing-sudo").to_str().unwrap()
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

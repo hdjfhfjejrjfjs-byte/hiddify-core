@@ -1,8 +1,11 @@
 //! Cross-platform OS service lifecycle (`HiddifyAdminBG` on Windows SCM, Linux systemd, macOS launchd),
 //! matching `v2/hcore/adminbgservice/platform_service.go` and `systemd_unit.go`.
 
-use crate::secret::{control_data_dir, ensure_control_secret, install_owner};
+use crate::secret::{
+    control_data_dir, ensure_control_secret, install_owner, prepare_service_directory,
+};
 use std::env;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -61,7 +64,7 @@ pub fn service_run_arguments() -> Vec<&'static str> {
 /// returning `(exit_code, message)` identical to `StartAdminBgService` in `platform_service.go`.
 pub fn control_service(action: &str, executable_override: Option<&Path>) -> (i32, String) {
     let data_dir = service_data_directory();
-    if let Err(e) = fs::create_dir_all(&data_dir) {
+    if let Err(e) = prepare_service_directory(&data_dir, action) {
         return (3, format!("Error: {e}"));
     }
     if action == "install" {

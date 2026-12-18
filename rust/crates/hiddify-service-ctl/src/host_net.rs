@@ -1492,6 +1492,209 @@ pub fn enumerate_host_interfaces() -> Result<Vec<HostInterface>, String> {
     Err("interface enumeration unsupported on this platform".to_string())
 }
 
+/// Routing switches on the egress interface the core binds its outbound dials to
+/// (`v2/hcore/diagnostics_network*.go`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRouting {
+    #[serde(rename = "ipv4Forwarding")]
+    pub ipv4_forwarding: bool,
+    #[serde(rename = "ipv6Forwarding")]
+    pub ipv6_forwarding: bool,
+    #[serde(rename = "weakHostSend")]
+    pub weak_host_send: bool,
+}
+
+impl EgressRouting {
+    /// Returns true when IPv4 forwarding is enabled on the egress adapter, which causes Windows
+    /// to stop honoring `IP_UNICAST_IF` and loop outbound dials back into the TUN default route.
+    pub const fn blocks_tunnel(&self) -> bool {
+        self.ipv4_forwarding
+    }
+}
+
+/// Combines per-family `(forwarding_enabled, weak_host_send)` results into `EgressRouting`,
+/// returning `None` only when neither family could be queried.
+pub fn egress_routing_from_families(
+    ipv4: Option<(bool, bool)>,
+    ipv6: Option<(bool, bool)>,
+) -> Option<EgressRouting> {
+    if ipv4.is_none() && ipv6.is_none() {
+        return None;
+    }
+    let (ipv4_forwarding, weak4) = ipv4.unwrap_or((false, false));
+    let (ipv6_forwarding, weak6) = ipv6.unwrap_or((false, false));
+    Some(EgressRouting {
+        ipv4_forwarding,
+        ipv6_forwarding,
+        weak_host_send: weak4 || weak6,
+    })
+}
+
+/// Reads the IPv4/IPv6 forwarding and weak-host send switches for the Windows interface `index`,
+/// returning `None` on non-Windows platforms or when the query fails.
+#[cfg(target_os = "windows")]
+pub fn interface_egress_routing(index: u32) -> Option<EgressRouting> {
+    const NO_ERROR: u32 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct MibIpInterfaceRow {
+        family: u16,
+        interface_luid: u64,
+        interface_index: u32,
+        max_reassembly_size: u32,
+        interface_identifier: u64,
+        min_router_advertisement_interval: u32,
+        max_router_advertisement_interval: u32,
+        advertising_enabled: u8,
+        forwarding_enabled: u8,
+        weak_host_send: u8,
+        weak_host_receive: u8,
+        use_automatic_metric: u8,
+        use_neighbor_unreachability_detection: u8,
+        managed_address_configuration_supported: u8,
+        other_stateful_configuration_supported: u8,
+        advertise_default_route: u8,
+        router_discovery_behavior: i32,
+        dad_transmits: u32,
+        base_reachable_time: u32,
+        retransmit_time: u32,
+        path_mtu_discovery_timeout: u32,
+        link_local_address_behavior: i32,
+        link_local_address_timeout: u32,
+        zone_indices: [u32; 16],
+        site_prefix_length: u32,
+        metric: u32,
+        nl_mtu: u32,
+        connected: u8,
+        supports_wake_up_patterns: u8,
+        supports_neighbor_discovery: u8,
+        supports_router_discovery: u8,
+        reachable_time: u32,
+        transmit_offload: u8,
+        receive_offload: u8,
+        disable_default_routes: u8,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn ConvertInterfaceIndexToLuid(interface_index: u32, interface_luid: *mut u64) -> u32;
+        fn InitializeIpInterfaceEntry(row: *mut MibIpInterfaceRow);
+        fn GetIpInterfaceEntry(row: *mut MibIpInterfaceRow) -> u32;
+    }
+
+    if index == 0 {
+        return None;
+    }
+    let mut luid: u64 = 0;
+    if unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) } != NO_ERROR {
+        return None;
+    }
+    let query_family = |family: u16| -> Option<(bool, bool)> {
+        let mut row = unsafe { core::mem::zeroed::<MibIpInterfaceRow>() };
+        unsafe { InitializeIpInterfaceEntry(&mut row) };
+        row.interface_luid = luid;
+        row.family = family;
+        if unsafe { GetIpInterfaceEntry(&mut row) } != NO_ERROR {
+            return None;
+        }
+        Some((row.forwarding_enabled != 0, row.weak_host_send != 0))
+    };
+    egress_routing_from_families(query_family(AF_INET), query_family(AF_INET6))
+}
+
+/// Reads the IPv4/IPv6 forwarding and weak-host send switches for the Windows interface `index`,
+/// returning `None` on non-Windows platforms or when the query fails.
+#[cfg(not(target_os = "windows"))]
+pub fn interface_egress_routing(index: u32) -> Option<EgressRouting> {
+    let _ = index;
+    None
+}
+
+/// Adds `routing` and `routingBlocksTunnel` to a `defaultInterface` diagnostics summary object.
+pub fn attach_egress_routing(
+    summary: &mut serde_json::Map<String, serde_json::Value>,
+    routing: Option<EgressRouting>,
+) {
+    if let Some(routing) = routing {
+        if let Ok(val) = serde_json::to_value(routing) {
+            summary.insert("routing".to_string(), val);
+            summary.insert(
+                "routingBlocksTunnel".to_string(),
+                serde_json::Value::Bool(routing.blocks_tunnel()),
+            );
+        }
+    }
+}
+
+/// Deduplicating tracker matching `egressRoutingWatch` in `v2/hcore/diagnostics_network.go`.
+#[derive(Debug, Default)]
+pub struct EgressRoutingWatch {
+    last: std::sync::Mutex<Option<(u32, EgressRouting)>>,
+}
+
+impl EgressRoutingWatch {
+    pub fn new() -> Self {
+        Self {
+            last: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn record(&self, index: u32, name: &str, routing: EgressRouting) -> Option<HostLogEntry> {
+        let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (index, routing);
+        if *guard == Some(key) {
+            return None;
+        }
+        let first = guard.is_none();
+        *guard = Some(key);
+        if routing.blocks_tunnel() {
+            Some(HostLogEntry {
+                level: "warning".to_string(),
+                message: format!(
+                    "IPv4 forwarding is on for {name}, the interface the core's connections leave by: \
+                     Windows then sends them into the VPN's own tunnel and nothing gets through. \
+                     Turn forwarding off on it (Set-NetIPInterface -InterfaceAlias \"{name}\" -Forwarding Disabled), \
+                     or stop the Routing and Remote Access service"
+                ),
+            })
+        } else if routing.ipv6_forwarding || routing.weak_host_send || !first {
+            Some(HostLogEntry {
+                level: "info".to_string(),
+                message: format!(
+                    "egress interface {name}: IPv4 forwarding {}, IPv6 forwarding {}, weak-host send {}",
+                    routing.ipv4_forwarding, routing.ipv6_forwarding, routing.weak_host_send
+                ),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn check(&self, index: u32, name: &str) -> Option<HostLogEntry> {
+        let routing = interface_egress_routing(index)?;
+        self.record(index, name, routing)
+    }
+}
+
+/// Reports whether the first `tun` inbound in a sing-box JSON config enables `auto_route`.
+pub fn routes_through_tun_config(config: &serde_json::Value) -> bool {
+    let Some(inbounds) = config.get("inbounds").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    for inbound in inbounds {
+        if inbound.get("type").and_then(|v| v.as_str()) == Some("tun") {
+            return inbound
+                .get("auto_route")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        }
+    }
+    false
+}
+
 /// Parses `route -n get -inet 1.1.1.1` output and returns the interface name when the first
 /// `interface:` line names a `utun*` VPN interface, otherwise `""`.
 pub fn parse_routed_vpn_interface(route_output: &str) -> String {
@@ -1822,5 +2025,95 @@ destination: default
         assert_eq!(both[0].0, "gsettings");
         assert_eq!(both[1].0, "kwriteconfig6");
         assert_eq!(both[2].0, "dbus-send");
+    }
+
+    #[test]
+    fn test_egress_routing_json_blocking_and_families() {
+        assert_eq!(egress_routing_from_families(None, None), None);
+        let v4_only = egress_routing_from_families(Some((true, false)), None).unwrap();
+        assert!(v4_only.blocks_tunnel());
+        assert!(!v4_only.ipv6_forwarding);
+        assert!(!v4_only.weak_host_send);
+
+        let v6_weak =
+            egress_routing_from_families(Some((false, false)), Some((true, true))).unwrap();
+        assert!(!v6_weak.blocks_tunnel());
+        assert!(v6_weak.ipv6_forwarding);
+        assert!(v6_weak.weak_host_send);
+
+        let serialized = serde_json::to_value(v6_weak).unwrap();
+        assert_eq!(serialized["ipv4Forwarding"], false);
+        assert_eq!(serialized["ipv6Forwarding"], true);
+        assert_eq!(serialized["weakHostSend"], true);
+        assert_eq!(
+            serde_json::from_value::<EgressRouting>(serialized).unwrap(),
+            v6_weak
+        );
+
+        let mut summary = serde_json::Map::new();
+        attach_egress_routing(&mut summary, None);
+        assert!(summary.is_empty());
+        attach_egress_routing(&mut summary, Some(v4_only));
+        assert_eq!(summary["routingBlocksTunnel"], true);
+        assert_eq!(summary["routing"]["ipv4Forwarding"], true);
+
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(interface_egress_routing(1), None);
+        #[cfg(target_os = "windows")]
+        assert_eq!(interface_egress_routing(0), None);
+    }
+
+    #[test]
+    fn test_egress_routing_watch_and_tun_check() {
+        let watch = EgressRoutingWatch::new();
+        let clean = EgressRouting::default();
+        assert_eq!(watch.record(3, "Ethernet", clean), None);
+        assert_eq!(watch.record(3, "Ethernet", clean), None);
+
+        let blocking = EgressRouting {
+            ipv4_forwarding: true,
+            ipv6_forwarding: false,
+            weak_host_send: false,
+        };
+        let warn = watch.record(3, "Ethernet", blocking).unwrap();
+        assert_eq!(warn.level, "warning");
+        assert!(warn.message.contains("Ethernet"));
+        assert!(warn
+            .message
+            .contains("Set-NetIPInterface -InterfaceAlias \"Ethernet\" -Forwarding Disabled"));
+        assert_eq!(watch.record(3, "Ethernet", blocking), None);
+
+        let cleared = watch.record(4, "Wi-Fi", clean).unwrap();
+        assert_eq!(cleared.level, "info");
+        assert!(cleared.message.contains("Wi-Fi"));
+        assert_eq!(watch.record(4, "Wi-Fi", clean), None);
+
+        let v6_watch = EgressRoutingWatch::new();
+        let v6_entry = v6_watch
+            .record(
+                5,
+                "Ethernet",
+                EgressRouting {
+                    ipv4_forwarding: false,
+                    ipv6_forwarding: true,
+                    weak_host_send: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(v6_entry.level, "info");
+
+        assert!(!routes_through_tun_config(&serde_json::json!({})));
+        assert!(!routes_through_tun_config(&serde_json::json!({
+            "inbounds": [{"type": "mixed"}]
+        })));
+        assert!(!routes_through_tun_config(&serde_json::json!({
+            "inbounds": [{"type": "tun", "auto_route": false}]
+        })));
+        assert!(!routes_through_tun_config(&serde_json::json!({
+            "inbounds": [{"type": "tun"}]
+        })));
+        assert!(routes_through_tun_config(&serde_json::json!({
+            "inbounds": [{"type": "mixed"}, {"type": "tun", "auto_route": true}]
+        })));
     }
 }

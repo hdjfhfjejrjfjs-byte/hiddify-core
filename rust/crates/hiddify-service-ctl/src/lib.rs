@@ -23,21 +23,24 @@ pub use grpc_client::{
     invoke_admin_bg_unary, is_port_in_use, AdminBgResponse, AdminBgStartRequest,
 };
 pub use host_net::{
-    build_linux_proxy_disable_plan, build_linux_proxy_enable_plan, enable_system_proxy,
-    enable_system_proxy_darwin, enumerate_host_interfaces, find_lan_ip, find_lan_ip_from,
-    host_has_ipv4, host_has_ipv4_from, host_interfaces_summary, parse_network_services,
-    parse_passwd_entry, parse_proc_environ_dbus, parse_proc_status_uid_ppid,
-    parse_routed_vpn_interface, prepare_router_host, prepare_router_host_at, proxy_points_at,
-    restore_router_host, restore_router_host_at, restore_system_proxy, restore_system_proxy_darwin,
-    routed_vpn_interface, split_host_port, summarize_host_interfaces, validate_proxy_address,
-    HostInterface, HostInterfaceSummary, HostLogEntry, RouterHostPrepareResult,
+    attach_egress_routing, build_linux_proxy_disable_plan, build_linux_proxy_enable_plan,
+    egress_routing_from_families, enable_system_proxy, enable_system_proxy_darwin,
+    enumerate_host_interfaces, find_lan_ip, find_lan_ip_from, host_has_ipv4, host_has_ipv4_from,
+    host_interfaces_summary, interface_egress_routing, parse_network_services, parse_passwd_entry,
+    parse_proc_environ_dbus, parse_proc_status_uid_ppid, parse_routed_vpn_interface,
+    prepare_router_host, prepare_router_host_at, proxy_points_at, restore_router_host,
+    restore_router_host_at, restore_system_proxy, restore_system_proxy_darwin,
+    routed_vpn_interface, routes_through_tun_config, split_host_port, summarize_host_interfaces,
+    validate_proxy_address, EgressRouting, EgressRoutingWatch, HostInterface, HostInterfaceSummary,
+    HostLogEntry, RouterHostPrepareResult,
 };
 pub use kv_store::{key_file_name, kv_all, kv_delete_batch, kv_get, kv_put_batch, KvError};
 pub use process::{process_alive, raise_priority};
 pub use secret::{
     build_stamp_path, control_data_dir, control_secret_path, ensure_control_secret, install_owner,
-    is_valid_resource_name, load_control_secret, read_binary_stamp, same_build, write_resources,
-    write_running_binary_stamp, MAX_VPN_RESOURCES_BYTES, MIN_SECRET_LENGTH,
+    is_valid_resource_name, load_control_secret, prepare_service_directory, read_binary_stamp,
+    same_build, write_resources, write_running_binary_stamp, LINUX_CONTROL_DATA_DIR,
+    MAX_VPN_RESOURCES_BYTES, MIN_SECRET_LENGTH,
 };
 pub use service::{control_service, data_directory_for, service_data_directory, ServiceState};
 
