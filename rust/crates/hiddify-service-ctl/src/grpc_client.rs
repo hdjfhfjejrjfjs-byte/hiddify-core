@@ -35,6 +35,12 @@ const FLAG_END_HEADERS: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
 const FLAG_PRIORITY: u8 = 0x20;
 
+const H2_DEFAULT_WINDOW_SIZE: i64 = 65_535;
+const H2_DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
+const H2_MAX_FRAME_SIZE_LIMIT: usize = 16_777_215;
+const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x0004;
+const SETTINGS_MAX_FRAME_SIZE: u16 = 0x0005;
+
 #[derive(Debug, Clone, Default)]
 pub struct AdminBgStartRequest {
     pub ipv6: bool,
@@ -396,11 +402,13 @@ pub fn invoke_admin_bg_unary(
     let path = format!("/adminbgservice.HiddifyAdminBG/{method}");
     let authority = addr.to_string();
 
-    // Connection preface + client SETTINGS (INITIAL_WINDOW_SIZE = 4 MiB)
-    let mut init_buf = Vec::with_capacity(256 + proto_payload.len());
+    // Send connection preface + client SETTINGS + HEADERS first, then stream DATA strictly
+    // within RFC 7540 connection and stream flow-control windows so payloads > 65,535 bytes
+    // never trigger GOAWAY(FLOW_CONTROL_ERROR) before the server delivers WINDOW_UPDATE.
+    let mut init_buf = Vec::with_capacity(256);
     init_buf.extend_from_slice(H2_PREFACE);
     let mut settings_payload = Vec::with_capacity(6);
-    settings_payload.extend_from_slice(&0x0004u16.to_be_bytes()); // SETTINGS_INITIAL_WINDOW_SIZE
+    settings_payload.extend_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
     settings_payload.extend_from_slice(&(4u32 << 20).to_be_bytes());
     write_h2_frame(&mut init_buf, FRAME_SETTINGS, 0, 0, &settings_payload);
 
@@ -424,29 +432,28 @@ pub fn invoke_admin_bg_unary(
         &hdr_block,
     );
 
-    // gRPC length-prefixed DATA frame(s) on stream 1 with END_STREAM
+    stream.write_all(&init_buf).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    // gRPC length-prefixed DATA message on stream 1
     let mut grpc_msg = Vec::with_capacity(5 + proto_payload.len());
     grpc_msg.push(0u8); // uncompressed
     grpc_msg.extend_from_slice(&(proto_payload.len() as u32).to_be_bytes());
     grpc_msg.extend_from_slice(proto_payload);
 
-    // Chunk into 16 KiB max frames (RFC 7540 default SETTINGS_MAX_FRAME_SIZE = 16384)
-    let chunks: Vec<&[u8]> = if grpc_msg.is_empty() {
-        vec![&[]]
-    } else {
-        grpc_msg.chunks(16_384).collect()
-    };
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let flags = if idx + 1 == chunks.len() {
-            FLAG_END_STREAM
-        } else {
-            0
-        };
-        write_h2_frame(&mut init_buf, FRAME_DATA, flags, 1, chunk);
-    }
-
-    stream.write_all(&init_buf).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
+    let mut conn_send_window: i64 = H2_DEFAULT_WINDOW_SIZE;
+    let mut stream_send_window: i64 = H2_DEFAULT_WINDOW_SIZE;
+    let mut peer_initial_window_size: i64 = H2_DEFAULT_WINDOW_SIZE;
+    let mut peer_max_frame_size: usize = H2_DEFAULT_MAX_FRAME_SIZE;
+    let mut sent_offset: usize = 0;
+    flush_request_data(
+        &mut stream,
+        &grpc_msg,
+        &mut sent_offset,
+        &mut conn_send_window,
+        &mut stream_send_window,
+        peer_max_frame_size,
+    )?;
 
     let mut dyn_table: VecDeque<(String, String)> = VecDeque::new();
     let mut data_buf: Vec<u8> = Vec::new();
@@ -459,10 +466,38 @@ pub fn invoke_admin_bg_unary(
         match ftype {
             FRAME_SETTINGS => {
                 if (flags & FLAG_ACK) == 0 {
+                    for pair in payload.chunks_exact(6) {
+                        let id = u16::from_be_bytes([pair[0], pair[1]]);
+                        let val = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
+                        match id {
+                            SETTINGS_INITIAL_WINDOW_SIZE => {
+                                let next_win = i64::from(val);
+                                stream_send_window += next_win - peer_initial_window_size;
+                                peer_initial_window_size = next_win;
+                            }
+                            SETTINGS_MAX_FRAME_SIZE => {
+                                let next_max = val as usize;
+                                if (H2_DEFAULT_MAX_FRAME_SIZE..=H2_MAX_FRAME_SIZE_LIMIT)
+                                    .contains(&next_max)
+                                {
+                                    peer_max_frame_size = next_max;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let mut ack = Vec::with_capacity(9);
                     write_h2_frame(&mut ack, FRAME_SETTINGS, FLAG_ACK, 0, &[]);
                     let _ = stream.write_all(&ack);
                     let _ = stream.flush();
+                    flush_request_data(
+                        &mut stream,
+                        &grpc_msg,
+                        &mut sent_offset,
+                        &mut conn_send_window,
+                        &mut stream_send_window,
+                        peer_max_frame_size,
+                    )?;
                 }
             }
             FRAME_PING => {
@@ -473,7 +508,28 @@ pub fn invoke_admin_bg_unary(
                     let _ = stream.flush();
                 }
             }
-            FRAME_WINDOW_UPDATE => {}
+            FRAME_WINDOW_UPDATE => {
+                if payload.len() == 4 {
+                    let inc = (u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]) & 0x7fff_ffff) as i64;
+                    if inc > 0 {
+                        if stream_id == 0 {
+                            conn_send_window += inc;
+                        } else if stream_id == 1 {
+                            stream_send_window += inc;
+                        }
+                        flush_request_data(
+                            &mut stream,
+                            &grpc_msg,
+                            &mut sent_offset,
+                            &mut conn_send_window,
+                            &mut stream_send_window,
+                            peer_max_frame_size,
+                        )?;
+                    }
+                }
+            }
             FRAME_HEADERS if stream_id == 1 => {
                 let mut block = strip_headers_padding_priority(flags, &payload)?;
                 let mut cur_flags = flags;
@@ -516,7 +572,7 @@ pub fn invoke_admin_bg_unary(
             }
             FRAME_GOAWAY => {
                 if data_buf.is_empty() && grpc_status.is_none() {
-                    return Err("server sent GOAWAY".to_string());
+                    return Err(format_goaway_error(&payload));
                 }
                 break;
             }
@@ -917,4 +973,174 @@ fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, String> {
         return Err("invalid hpack huffman padding".to_string());
     }
     Ok(out)
+}
+
+fn flush_request_data(
+    stream: &mut TcpStream,
+    grpc_msg: &[u8],
+    sent_offset: &mut usize,
+    conn_send_window: &mut i64,
+    stream_send_window: &mut i64,
+    max_frame_size: usize,
+) -> Result<(), String> {
+    if *sent_offset >= grpc_msg.len() {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    while *sent_offset < grpc_msg.len() {
+        let avail = (*conn_send_window).min(*stream_send_window);
+        if avail <= 0 {
+            break;
+        }
+        let remaining = grpc_msg.len() - *sent_offset;
+        let chunk_len = remaining.min(max_frame_size).min(avail as usize);
+        let next_offset = *sent_offset + chunk_len;
+        let flags = if next_offset == grpc_msg.len() {
+            FLAG_END_STREAM
+        } else {
+            0
+        };
+        write_h2_frame(&mut out, FRAME_DATA, flags, 1, &grpc_msg[*sent_offset..next_offset]);
+        *sent_offset = next_offset;
+        *conn_send_window -= chunk_len as i64;
+        *stream_send_window -= chunk_len as i64;
+    }
+    if !out.is_empty() {
+        stream.write_all(&out).map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn format_goaway_error(payload: &[u8]) -> String {
+    if payload.len() < 8 {
+        return "server sent GOAWAY".to_string();
+    }
+    let code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let name = match code {
+        0 => "NO_ERROR",
+        1 => "PROTOCOL_ERROR",
+        2 => "INTERNAL_ERROR",
+        3 => "FLOW_CONTROL_ERROR",
+        4 => "SETTINGS_TIMEOUT",
+        5 => "STREAM_CLOSED",
+        6 => "FRAME_SIZE_ERROR",
+        7 => "REFUSED_STREAM",
+        8 => "CANCEL",
+        9 => "COMPRESSION_ERROR",
+        10 => "CONNECT_ERROR",
+        11 => "ENHANCE_YOUR_CALM",
+        12 => "INADEQUATE_SECURITY",
+        13 => "HTTP_1_1_REQUIRED",
+        _ => "UNKNOWN",
+    };
+    let debug = String::from_utf8_lossy(&payload[8..]).trim().to_string();
+    if debug.is_empty() {
+        format!("server sent GOAWAY ({name} [{code}])")
+    } else {
+        format!("server sent GOAWAY ({name} [{code}]: {debug})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_goaway_error_decodes_code_and_debug() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&3u32.to_be_bytes());
+        assert_eq!(
+            format_goaway_error(&payload),
+            "server sent GOAWAY (FLOW_CONTROL_ERROR [3])"
+        );
+        payload.extend_from_slice(b"window exceeded");
+        assert_eq!(
+            format_goaway_error(&payload),
+            "server sent GOAWAY (FLOW_CONTROL_ERROR [3]: window exceeded)"
+        );
+    }
+
+    #[test]
+    fn test_invoke_admin_bg_unary_respects_h2_flow_control_for_large_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![0x42u8; 200_000];
+        let expected_grpc_len = 5 + payload.len();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut preface = [0u8; 24];
+            sock.read_exact(&mut preface).unwrap();
+            assert_eq!(&preface, H2_PREFACE);
+
+            let mut conn_recv_window: i64 = H2_DEFAULT_WINDOW_SIZE;
+            let mut stream_recv_window: i64 = H2_DEFAULT_WINDOW_SIZE;
+            let mut total_data = 0usize;
+            let mut opened_window = false;
+            loop {
+                let (ftype, flags, sid, pay) = read_h2_frame(&mut sock).unwrap();
+                if ftype == FRAME_DATA && sid == 1 {
+                    conn_recv_window -= pay.len() as i64;
+                    stream_recv_window -= pay.len() as i64;
+                    assert!(
+                        conn_recv_window >= 0 && stream_recv_window >= 0,
+                        "client violated RFC 7540 initial send window"
+                    );
+                    total_data += pay.len();
+                    if !opened_window {
+                        opened_window = true;
+                        let mut frames = Vec::new();
+                        let mut settings = Vec::new();
+                        settings.extend_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
+                        settings.extend_from_slice(&(1u32 << 20).to_be_bytes());
+                        write_h2_frame(&mut frames, FRAME_SETTINGS, 0, 0, &settings);
+                        let inc = (1u32 << 20).to_be_bytes();
+                        write_h2_frame(&mut frames, FRAME_WINDOW_UPDATE, 0, 0, &inc);
+                        write_h2_frame(&mut frames, FRAME_WINDOW_UPDATE, 0, 1, &inc);
+                        conn_recv_window += 1 << 20;
+                        stream_recv_window += 1 << 20;
+                        sock.write_all(&frames).unwrap();
+                        sock.flush().unwrap();
+                    }
+                    if (flags & FLAG_END_STREAM) != 0 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(total_data, expected_grpc_len);
+
+            let mut resp = Vec::new();
+            let mut hdr = Vec::new();
+            encode_hpack_literal(&mut hdr, ":status", "200");
+            encode_hpack_literal(&mut hdr, "content-type", "application/grpc");
+            write_h2_frame(&mut resp, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr);
+
+            let proto = [0x0a, 0x02, b'O', b'K'];
+            let mut body = Vec::with_capacity(5 + proto.len());
+            body.push(0);
+            body.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+            body.extend_from_slice(&proto);
+            write_h2_frame(&mut resp, FRAME_DATA, 0, 1, &body);
+
+            let mut trl = Vec::new();
+            encode_hpack_literal(&mut trl, "grpc-status", "0");
+            write_h2_frame(
+                &mut resp,
+                FRAME_HEADERS,
+                FLAG_END_HEADERS | FLAG_END_STREAM,
+                1,
+                &trl,
+            );
+            sock.write_all(&resp).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let resp = invoke_admin_bg_unary(addr, None, "Start", &payload, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(resp.message, "OK");
+        server.join().unwrap();
+    }
 }
